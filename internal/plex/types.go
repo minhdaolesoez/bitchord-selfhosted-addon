@@ -34,6 +34,7 @@ type Media struct {
 type Part struct {
 	Key       string   `json:"key"`
 	Container string   `json:"container"`
+	Size      int64    `json:"size"`
 	Stream    []Stream `json:"Stream"`
 }
 
@@ -88,6 +89,7 @@ func (t Track) convert() media.Track {
 	out.BitrateKbps = cmp.Or(m.Bitrate, stream.Bitrate)
 	out.SampleRate = stream.SamplingRate
 	out.BitDepth = stream.BitDepth
+	out.SizeBytes = part.Size
 	out.FileRef = part.Key
 	return out
 }

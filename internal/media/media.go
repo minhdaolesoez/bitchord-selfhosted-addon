@@ -26,6 +26,7 @@ type Track struct {
 	BitrateKbps int
 	SampleRate  int
 	BitDepth    int
+	SizeBytes   int64
 	FileRef     string
 	ArtRef      string
 }
@@ -60,8 +61,63 @@ func AudioFormat(codec, container string) string {
 
 func Lossless(format string) bool {
 	switch format {
-	case "flac", "alac", "wav", "aiff", "wavpack", "ape", "dsd":
+	case "flac", "alac", "wav", "pcm", "aiff", "wavpack", "ape", "dsd":
 		return true
 	}
 	return false
+}
+
+// IsWAV reports whether track is already stored in a native RIFF/RF64 WAV container.
+func IsWAV(track Track) bool {
+	return track.Container == "wav" || track.Codec == "wav"
+}
+
+// FileExtension returns the lowercase filename extension (without leading dot)
+// for a track's container or codec, defaulting to "bin" only when neither is known.
+func FileExtension(codec, container string) string {
+	switch container {
+	case "wav", "flac", "mp3", "m4a", "aac", "ogg", "opus", "aiff", "wma", "wv", "ape", "dsf", "dff", "webm", "mka":
+		return container
+	case "mp4":
+		return "m4a"
+	case "oga":
+		return "ogg"
+	case "aif":
+		return "aiff"
+	}
+	switch codec {
+	case "wav", "pcm":
+		return "wav"
+	case "flac":
+		return "flac"
+	case "alac", "eac3-joc":
+		return "m4a"
+	case "mp3":
+		return "mp3"
+	case "aac":
+		return "m4a"
+	case "opus":
+		return "opus"
+	case "vorbis":
+		return "ogg"
+	case "aiff":
+		return "aiff"
+	case "wavpack":
+		return "wv"
+	case "ape":
+		return "ape"
+	case "dsd":
+		return "dsf"
+	case "wma":
+		return "wma"
+	case "eac3", "ec3":
+		return "eac3"
+	}
+	if container != "" {
+		return container
+	}
+	if codec != "" {
+		return codec
+	}
+	return "bin"
 }

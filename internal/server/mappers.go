@@ -55,6 +55,13 @@ type streamJSON struct {
 }
 
 func toTrackJSON(base string, track media.Track) trackJSON {
+	return toTrackJSONMode(base, track, false)
+}
+
+func toTrackJSONMode(base string, track media.Track, wavMode bool) trackJSON {
+	if wavMode {
+		track = asWAVTrack(track)
+	}
 	out := trackJSON{
 		ID:           track.ID,
 		Title:        track.Title,
@@ -70,6 +77,23 @@ func toTrackJSON(base string, track media.Track) trackJSON {
 	if track.ArtRef != "" {
 		out.ArtworkURL = base + "/art/" + track.ID
 	}
+	return out
+}
+
+func asWAVTrack(track media.Track) media.Track {
+	out := track
+	if out.SampleRate <= 0 {
+		out.SampleRate = 44100
+	}
+	if out.BitDepth <= 0 {
+		out.BitDepth = 16
+	}
+	if !media.IsWAV(track) || out.BitrateKbps <= 0 {
+		// Stereo uncompressed PCM kbps = sampleRate * bitDepth * 2 / 1000
+		out.BitrateKbps = (out.SampleRate * out.BitDepth * 2) / 1000
+	}
+	out.Codec = "wav"
+	out.Container = "wav"
 	return out
 }
 

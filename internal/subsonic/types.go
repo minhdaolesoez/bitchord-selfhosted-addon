@@ -207,6 +207,7 @@ func (c Child) convert() media.Track {
 		BitrateKbps: c.BitRate,
 		SampleRate:  c.SamplingRate,
 		BitDepth:    c.BitDepth,
+		SizeBytes:   c.Size,
 		Container:   container,
 		Codec:       media.AudioFormat(codecOf(c.Suffix, c.ContentType), container),
 	}

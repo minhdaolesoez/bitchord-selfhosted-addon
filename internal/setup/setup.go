@@ -21,6 +21,7 @@ import (
 
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/registry"
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/store"
+	"github.com/rairulyle/bitchord-selfhosted-addon/internal/telegram"
 )
 
 var (
@@ -66,6 +67,12 @@ type Runtime interface {
 	JellyfinSignIn(ctx context.Context, serverURL, username, password string) (registry.Account, error)
 	JellyfinSignOut(ctx context.Context, serverURL, deviceID, token string) error
 	NavidromeSignIn(ctx context.Context, serverURL, username, password string) (registry.Account, error)
+	TelegramStartPhone(ctx context.Context, apiID int, apiHash, phone string) (telegram.PhoneChallenge, error)
+	TelegramResendPhone(ctx context.Context, flowID string) (telegram.PhoneChallenge, error)
+	TelegramVerifyPhone(ctx context.Context, flowID, code, password string) (registry.Account, error)
+	TelegramStartQR(ctx context.Context, apiID int, apiHash string) (string, telegram.QRStatus, error)
+	TelegramPollQR(flowID string) (telegram.QRStatus, bool)
+	TelegramVerifyQRPassword(ctx context.Context, flowID, password string) (registry.Account, error)
 	TokenInUse(slug, token string) (bool, <-chan struct{})
 }
 
@@ -211,6 +218,12 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("GET /setup/plex/pin/{id}", a.plexPoll)
 	mux.HandleFunc("POST /setup/jellyfin/signin", a.jellyfinSignIn)
 	mux.HandleFunc("POST /setup/navidrome/signin", a.navidromeSignIn)
+	mux.HandleFunc("POST /setup/telegram/phone/start", a.telegramPhoneStart)
+	mux.HandleFunc("POST /setup/telegram/phone/resend", a.telegramPhoneResend)
+	mux.HandleFunc("POST /setup/telegram/phone/verify", a.telegramPhoneVerify)
+	mux.HandleFunc("POST /setup/telegram/qr/start", a.telegramQRStart)
+	mux.HandleFunc("GET /setup/telegram/qr/{id}", a.telegramQRPoll)
+	mux.HandleFunc("POST /setup/telegram/qr/password", a.telegramQRPassword)
 	mux.HandleFunc("/setup/", func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "not found", http.StatusNotFound) })
 
 	outer := http.NewServeMux()

@@ -5,7 +5,7 @@
     <a class="button secondary" href="/setup">← Back to servers</a>
   </div>
 
-  <form method="post" action="{{.Action}}" id="server-form" data-kind="{{.Kind}}" data-slug="{{.Slug}}" data-csrf="{{.CSRF}}" class="form-body">
+  <form method="post" action="{{.Action}}" id="server-form" data-kind="{{.Kind}}" data-slug="{{.Slug}}" data-csrf="{{.CSRF}}" data-library="{{.Library}}" class="form-body">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="token_ref" id="token_ref" value="">
 
@@ -28,11 +28,13 @@
           <span class="prefixed"><span class="prefix" id="kind-prefix">{{.KindName}} -</span><input type="text" name="label" value="{{.Label}}" maxlength="16" placeholder="Home"></span>
         </label>
 
-        <label>Server URL
-          <input type="url" name="url" id="url" value="{{.URL}}" placeholder="http://plex:32400" list="server-addresses" required>
-        </label>
-        <datalist id="server-addresses"></datalist>
-        <p class="hint">The address the addon container uses to reach the server, such as a Docker service name.</p>
+        <div id="url-group" {{if eq .Kind "telegram"}}hidden{{end}}>
+          <label>Server URL
+            <input type="url" name="url" id="url" value="{{.URL}}" placeholder="http://plex:32400" list="server-addresses" {{if ne .Kind "telegram"}}required{{end}}>
+          </label>
+          <datalist id="server-addresses"></datalist>
+          <p class="hint" style="margin-top: 4px;">The address the addon container uses to reach the server, such as a Docker service name.</p>
+        </div>
 
         <fieldset id="credentials">
           <legend>Credentials</legend>
@@ -59,6 +61,40 @@
               <button type="button" id="nd-signin" class="secondary" style="width: fit-content;">Sign in</button>
               <p class="hint">Uses the Subsonic API (compatible with Navidrome, Gonic, Lyrion/LMS, Airsonic, Funkwhale, Ampache, etc.). The username and password are checked once and stored to stream your library. <em>Tip: For best security, use a dedicated non-admin user account.</em></p>
             </div>
+            <div data-kind-panel="telegram" {{if ne .Kind "telegram"}}hidden{{end}}>
+              <label>Telegram API ID <input type="number" id="tg-api-id" placeholder="12345678" autocomplete="off"></label>
+              <label style="margin-top: 8px;">Telegram API Hash <input type="password" id="tg-api-hash" placeholder="0123456789abcdef0123456789abcdef" autocomplete="off"></label>
+              <p class="hint" style="margin: 4px 0 8px;">Create an app at <a href="https://my.telegram.org/apps" target="_blank" rel="noopener" class="server-link">my.telegram.org/apps</a> to get your API ID &amp; API Hash.</p>
+
+              <div class="tg-auth-actions">
+                <button type="button" id="tg-qr-btn" class="secondary">Sign in with QR Code</button>
+                <button type="button" id="tg-phone-toggle" class="secondary">Sign in with Phone</button>
+              </div>
+
+              <div id="tg-qr-box" class="tg-qr-box" hidden>
+                <div id="tg-qr-svg" class="tg-qr-svg"></div>
+                <p class="hint" id="tg-qr-hint">Open Telegram on your phone → <strong>Settings → Devices → Link Desktop Device</strong> and scan this QR code.</p>
+                <div id="tg-qr-2fa" style="width: 100%; text-align: left;" hidden>
+                  <label>Two-Step Verification Password <input type="password" id="tg-qr-password" autocomplete="off" placeholder="Telegram Cloud Password"></label>
+                  <button type="button" id="tg-qr-submit-2fa" class="secondary" style="margin-top: 8px;">Verify 2FA Password</button>
+                </div>
+              </div>
+
+              <div id="tg-phone-box" style="margin-top: 10px;" hidden>
+                <label>Phone Number (with country code) <input type="tel" id="tg-phone" placeholder="+14155552671" autocomplete="off"></label>
+                <div class="tg-auth-actions" style="margin-top: 8px;">
+                  <button type="button" id="tg-send-code" class="secondary">Send code</button>
+                  <button type="button" id="tg-resend-code" class="secondary" hidden>Resend via SMS / Call</button>
+                </div>
+                <div id="tg-code-step" style="margin-top: 10px;" hidden>
+                  <label>Login Code <input type="text" id="tg-code" placeholder="12345" autocomplete="one-time-code"></label>
+                  <div id="tg-phone-2fa-wrap" style="margin-top: 8px;" hidden>
+                    <label>Two-Step Verification Password <input type="password" id="tg-phone-password" autocomplete="off" placeholder="Telegram Cloud Password"></label>
+                  </div>
+                  <button type="button" id="tg-verify-phone" class="secondary" style="margin-top: 8px;">Verify code</button>
+                </div>
+              </div>
+            </div>
           </div>
 
           <div class="panel" data-panel="token" id="panel-token" role="tabpanel" aria-labelledby="token-tab-btn" hidden>
@@ -66,6 +102,7 @@
             <p class="hint" data-kind-panel="plex" {{if ne .Kind "plex"}}hidden{{end}}>In Plex Web, open any item, choose Get Info, then View XML. The address ends with <code>X-Plex-Token=</code> and the token.</p>
             <p class="hint" data-kind-panel="jellyfin" {{if ne .Kind "jellyfin"}}hidden{{end}}>In Jellyfin, open Dashboard, then API Keys under Advanced, and add a key. An API key sees every library.</p>
             <p class="hint" data-kind-panel="navidrome" {{if ne .Kind "navidrome"}}hidden{{end}}>Enter your username and password above and press Sign in. Subsonic servers use username and password authentication.</p>
+            <p class="hint" data-kind-panel="telegram" {{if ne .Kind "telegram"}}hidden{{end}}>Paste <code>api_id:api_hash:TELEGRAM_SESSION</code> from an existing Telegram-Music-Addon / Telethon setup (or a <code>tg1:...</code> token) to reuse your session without logging in again.</p>
           </div>
         </fieldset>
 
@@ -76,13 +113,27 @@
       </div>
 
       <div class="form-col">
-        <label>Library
-          <select name="library" id="library">
-            <option value="">All music libraries</option>
-            {{if .Library}}<option value="{{.Library}}" selected>{{or .LibraryName .Library}}</option>{{end}}
-          </select>
-        </label>
-        <p class="hint">Test the connection to list the server's music libraries.</p>
+        <div id="single-library-group" {{if eq .Kind "telegram"}}hidden{{end}}>
+          <label>Library
+            <select name="library" id="library">
+              <option value="">All music libraries</option>
+              {{if and .Library (ne .Kind "telegram")}}<option value="{{.Library}}" selected>{{or .LibraryName .Library}}</option>{{end}}
+            </select>
+          </label>
+          <p class="hint" style="margin-top: 4px;">Test the connection to list the server's music libraries.</p>
+        </div>
+
+        <div id="tg-channels-group" {{if ne .Kind "telegram"}}hidden{{end}}>
+          <input type="hidden" name="tg_channels_ui" id="tg-channels-ui" value="1" {{if ne .Kind "telegram"}}disabled{{end}}>
+          <label>Telegram Music Channels</label>
+          <div id="tg-channel-list" class="tg-channel-list" style="margin-top: 6px;">
+            <span class="hint">Sign in and click <strong>Test connection</strong> to load your channels. Leave all unchecked to scan every channel.</span>
+          </div>
+          <label style="margin-top: 10px;">Extra Channel IDs or @usernames (optional)
+            <input type="text" name="custom_channels" id="tg-custom-channels" value="{{if eq .Kind "telegram"}}{{.Library}}{{end}}" placeholder="@my_music_channel, -1001234567890" autocomplete="off">
+          </label>
+          <p class="hint" style="margin-top: 4px;">Check one or multiple channels above, or enter comma-separated channel IDs / <code>@usernames</code>. Leave everything blank to index all channels.</p>
+        </div>
 
         <label>Sync Interval
           <select name="sync_interval" id="sync_interval">
@@ -111,6 +162,12 @@
           </div>
         </fieldset>
 
+        <fieldset style="padding: 12px 14px;">
+          <legend>WAV Streaming</legend>
+          <label class="inline"><input type="checkbox" name="stream_wav" value="1" {{if .StreamWAV}}checked{{end}}> Stream as uncompressed WAV (<code>.wav</code> URLs)</label>
+          <p class="hint" style="margin-top: 6px;">Serves lossless PCM <code>.wav</code> URLs to BitChord (native <code>.wav</code> passthrough or on-the-fly FFmpeg decoding). Direct <code>/file/{id}.wav</code> links and the <strong>WebDAV (WAV)</strong> endpoint always work even when unchecked.</p>
+        </fieldset>
+
         <label class="inline" style="margin-top: 4px;"><input type="checkbox" name="enabled" value="1" {{if .Enabled}}checked{{end}}> Enabled</label>
       </div>
     </div>
@@ -126,20 +183,51 @@
 (function () {
   var form = document.getElementById('server-form');
   var csrf = form.dataset.csrf;
-  var names = { plex: 'Plex', jellyfin: 'Jellyfin', navidrome: 'Navidrome' };
-  var tokenLabels = { plex: 'Plex token', jellyfin: 'Jellyfin API key', navidrome: 'Navidrome user:password' };
-  var urlPlaceholders = { plex: 'http://plex:32400', jellyfin: 'http://jellyfin:8096', navidrome: 'http://navidrome:4533' };
+  var names = { plex: 'Plex', jellyfin: 'Jellyfin', navidrome: 'Navidrome', telegram: 'Telegram' };
+  var tokenLabels = { plex: 'Plex token', jellyfin: 'Jellyfin API key', navidrome: 'Navidrome user:password', telegram: 'Telegram session token' };
+  var urlPlaceholders = { plex: 'http://plex:32400', jellyfin: 'http://jellyfin:8096', navidrome: 'http://navidrome:4533', telegram: 'https://api.telegram.org' };
   var result = document.getElementById('test-result');
+  var qrPollTimer = null;
+  var activeQRFlow = '';
+  var activePhoneFlow = '';
+
+  function stopQRPoll() {
+    if (qrPollTimer) {
+      clearTimeout(qrPollTimer);
+      qrPollTimer = null;
+    }
+  }
 
   function kind() {
     var checked = form.querySelector('input[name=kind]:checked') || form.querySelector('input[name=kind][type=hidden]');
     return checked ? checked.value : form.dataset.kind;
   }
+
   function showKind() {
     var k = kind();
-    document.getElementById('kind-prefix').textContent = names[k] + ' -';
-    document.getElementById('token-label').textContent = tokenLabels[k];
-    document.getElementById('url').placeholder = urlPlaceholders[k];
+    document.getElementById('kind-prefix').textContent = (names[k] || k) + ' -';
+    document.getElementById('token-label').textContent = tokenLabels[k] || 'Token';
+    var urlInput = document.getElementById('url');
+    urlInput.placeholder = urlPlaceholders[k] || '';
+    var urlGroup = document.getElementById('url-group');
+    if (urlGroup) {
+      urlGroup.hidden = (k === 'telegram');
+      urlInput.required = (k !== 'telegram');
+      if (k === 'telegram' && !urlInput.value.trim()) {
+        urlInput.value = 'https://api.telegram.org';
+      } else if (k !== 'telegram' && urlInput.value.trim() === 'https://api.telegram.org') {
+        urlInput.value = '';
+      }
+    }
+    var singleLib = document.getElementById('single-library-group');
+    var tgChGroup = document.getElementById('tg-channels-group');
+    var tgChUI = document.getElementById('tg-channels-ui');
+    if (singleLib && tgChGroup && tgChUI) {
+      singleLib.hidden = (k === 'telegram');
+      tgChGroup.hidden = (k !== 'telegram');
+      tgChUI.disabled = (k !== 'telegram');
+    }
+
     form.querySelectorAll('[data-kind-panel]').forEach(function (el) { el.hidden = el.dataset.kindPanel !== k; });
     var tokenTab = document.getElementById('token-tab-btn');
     if (tokenTab) {
@@ -150,6 +238,7 @@
       }
     }
   }
+
   function updateSegmented() {
     form.querySelectorAll('.segmented-pill').forEach(function (pill) {
       var r = pill.querySelector('input[type=radio]');
@@ -158,6 +247,7 @@
   }
   form.querySelectorAll('input[name=kind]').forEach(function (radio) {
     radio.addEventListener('change', function () {
+      stopQRPoll();
       updateSegmented();
       showKind();
     });
@@ -196,7 +286,12 @@
     el.hidden = false;
     document.getElementById('token').value = '';
   }
+
   function fillLibraries(libraries) {
+    if (kind() === 'telegram') {
+      fillTelegramChannels(libraries);
+      return;
+    }
     var select = document.getElementById('library');
     var current = select.value;
     select.innerHTML = '<option value="">All music libraries</option>';
@@ -207,13 +302,63 @@
     });
   }
 
+  function fillTelegramChannels(libraries) {
+    var listEl = document.getElementById('tg-channel-list');
+    var customEl = document.getElementById('tg-custom-channels');
+    if (!listEl) return;
+
+    var rawCurrent = customEl ? customEl.value : (form.dataset.library || '');
+    var selectedTokens = rawCurrent.split(/[,;\n\r]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    var matchedSet = {};
+
+    listEl.innerHTML = '';
+    if (!libraries || libraries.length === 0) {
+      listEl.innerHTML = '<span class="hint">No channels found on this account yet. You can still enter @usernames or channel IDs below.</span>';
+      return;
+    }
+
+    libraries.forEach(function (lib) {
+      var label = document.createElement('label');
+      label.className = 'tg-channel-item';
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.name = 'channels';
+      cb.value = lib.id;
+      var isSelected = selectedTokens.some(function (tok) {
+        var clean = tok.replace(/^-100/, '');
+        if (clean === lib.id || tok.toLowerCase() === lib.name.toLowerCase()) {
+          matchedSet[tok] = true;
+          return true;
+        }
+        return false;
+      });
+      cb.checked = isSelected;
+      var span = document.createElement('span');
+      span.textContent = lib.name + ' (' + lib.id + ')';
+      label.appendChild(cb);
+      label.appendChild(span);
+      listEl.appendChild(label);
+    });
+
+    // Keep only unmatched custom tokens in the text box so checked items are not duplicated.
+    if (customEl) {
+      var leftover = selectedTokens.filter(function (tok) { return !matchedSet[tok]; });
+      customEl.value = leftover.join(', ');
+    }
+  }
+
   document.getElementById('test').addEventListener('click', function () {
     result.textContent = 'Testing…';
-    post('/setup/servers/test', { kind: kind(), url: document.getElementById('url').value, token: document.getElementById('token').value, token_ref: document.getElementById('token_ref').value, slug: form.dataset.slug })
+    result.className = 'hint';
+    var k = kind();
+    var u = document.getElementById('url').value;
+    if (k === 'telegram' && !u.trim()) u = 'https://api.telegram.org';
+    post('/setup/servers/test', { kind: k, url: u, token: document.getElementById('token').value, token_ref: document.getElementById('token_ref').value, slug: form.dataset.slug })
       .then(function (answer) {
         if (!answer.ok) { result.textContent = answer.error; result.className = 'error'; return; }
         fillLibraries(answer.libraries);
-        result.textContent = 'Connected' + (answer.version ? ' to version ' + answer.version : '') + ', ' + answer.libraries.length + ' music librar' + (answer.libraries.length === 1 ? 'y' : 'ies') + '.';
+        var noun = k === 'telegram' ? (answer.libraries.length === 1 ? 'channel' : 'channels') : (answer.libraries.length === 1 ? 'music library' : 'music libraries');
+        result.textContent = 'Connected' + (answer.version ? ' to ' + answer.version : '') + ', ' + answer.libraries.length + ' ' + noun + '.';
         result.className = 'ok';
       })
       .catch(function (error) { result.textContent = friendly(error, 'The addon did not answer.'); result.className = 'error'; });
@@ -296,6 +441,192 @@
       });
   });
 
+  // ---- Telegram QR & Phone Login
+  function readTGAppCreds() {
+    var idVal = parseInt(document.getElementById('tg-api-id').value, 10) || 0;
+    var hashVal = (document.getElementById('tg-api-hash').value || '').trim();
+    return { api_id: idVal, api_hash: hashVal };
+  }
+
+  document.getElementById('tg-qr-btn').addEventListener('click', function () {
+    var creds = readTGAppCreds();
+    if (!creds.api_id || !creds.api_hash) {
+      result.textContent = 'Enter your Telegram API ID and API Hash first.';
+      result.className = 'error';
+      return;
+    }
+    stopQRPoll();
+    var btn = this;
+    btn.disabled = true;
+    document.getElementById('tg-phone-box').hidden = true;
+    var qrBox = document.getElementById('tg-qr-box');
+    var qrSVG = document.getElementById('tg-qr-svg');
+    var qr2FA = document.getElementById('tg-qr-2fa');
+    qr2FA.hidden = true;
+    result.textContent = 'Generating Telegram QR code…';
+    result.className = 'hint';
+
+    post('/setup/telegram/qr/start', creds).then(function (ans) {
+      btn.disabled = false;
+      if (!ans.ok) {
+        result.textContent = ans.error;
+        result.className = 'error';
+        return;
+      }
+      activeQRFlow = ans.flow_id;
+      qrSVG.innerHTML = ans.qr_svg || '';
+      qrBox.hidden = false;
+      result.textContent = 'Waiting for QR scan in Telegram…';
+      result.className = 'hint';
+
+      var polls = 0;
+      var pollQR = function () {
+        if (++polls > 180 || activeQRFlow !== ans.flow_id) return;
+        fetch('/setup/telegram/qr/' + encodeURIComponent(ans.flow_id), { headers: { 'X-CSRF-Token': csrf } })
+          .then(asJSON)
+          .then(function (st) {
+            if (!st.ok) {
+              result.textContent = st.error || 'QR login failed.';
+              result.className = 'error';
+              return;
+            }
+            if (st.qr_svg) qrSVG.innerHTML = st.qr_svg;
+            if (st.state === '2fa_required') {
+              qrSVG.hidden = true;
+              qr2FA.hidden = false;
+              result.textContent = 'Scan accepted! Enter your Two-Step Verification password.';
+              result.className = 'hint';
+              document.getElementById('tg-qr-password').focus();
+              return;
+            }
+            if (st.state === 'authorized') {
+              qrBox.hidden = true;
+              document.getElementById('token_ref').value = st.ref;
+              signedIn(st.username);
+              document.getElementById('test').click();
+              return;
+            }
+            qrPollTimer = setTimeout(pollQR, 2000);
+          })
+          .catch(function (err) {
+            result.textContent = friendly(err, 'Lost connection while polling QR login.');
+            result.className = 'error';
+          });
+      };
+      qrPollTimer = setTimeout(pollQR, 2000);
+    }).catch(function (err) {
+      btn.disabled = false;
+      result.textContent = friendly(err, 'The addon did not answer.');
+      result.className = 'error';
+    });
+  });
+
+  document.getElementById('tg-qr-submit-2fa').addEventListener('click', function () {
+    var pw = document.getElementById('tg-qr-password');
+    result.textContent = 'Verifying 2FA password…';
+    result.className = 'hint';
+    post('/setup/telegram/qr/password', { flow_id: activeQRFlow, password: pw.value })
+      .then(function (ans) {
+        pw.value = '';
+        if (!ans.ok) { result.textContent = ans.error; result.className = 'error'; return; }
+        document.getElementById('tg-qr-box').hidden = true;
+        document.getElementById('token_ref').value = ans.ref;
+        signedIn(ans.username);
+        document.getElementById('test').click();
+      })
+      .catch(function (err) {
+        pw.value = '';
+        result.textContent = friendly(err, 'The addon did not answer.');
+        result.className = 'error';
+      });
+  });
+
+  document.getElementById('tg-phone-toggle').addEventListener('click', function () {
+    stopQRPoll();
+    document.getElementById('tg-qr-box').hidden = true;
+    var box = document.getElementById('tg-phone-box');
+    box.hidden = !box.hidden;
+    if (!box.hidden) document.getElementById('tg-phone').focus();
+  });
+
+  document.getElementById('tg-send-code').addEventListener('click', function () {
+    var creds = readTGAppCreds();
+    var phone = document.getElementById('tg-phone').value;
+    if (!creds.api_id || !creds.api_hash || !phone.trim()) {
+      result.textContent = 'Enter API ID, API Hash, and phone number (+countrycode).';
+      result.className = 'error';
+      return;
+    }
+    var btn = this;
+    btn.disabled = true;
+    result.textContent = 'Requesting login code from Telegram…';
+    result.className = 'hint';
+    post('/setup/telegram/phone/start', { api_id: creds.api_id, api_hash: creds.api_hash, phone: phone })
+      .then(function (ans) {
+        btn.disabled = false;
+        if (!ans.ok) { result.textContent = ans.error; result.className = 'error'; return; }
+        activePhoneFlow = ans.flow_id;
+        document.getElementById('tg-code-step').hidden = false;
+        document.getElementById('tg-resend-code').hidden = false;
+        result.textContent = 'Code sent via ' + ans.delivery_type + '.';
+        result.className = 'ok';
+        document.getElementById('tg-code').focus();
+      })
+      .catch(function (err) {
+        btn.disabled = false;
+        result.textContent = friendly(err, 'The addon did not answer.');
+        result.className = 'error';
+      });
+  });
+
+  document.getElementById('tg-resend-code').addEventListener('click', function () {
+    if (!activePhoneFlow) return;
+    var btn = this;
+    btn.disabled = true;
+    result.textContent = 'Requesting alternate code delivery…';
+    result.className = 'hint';
+    post('/setup/telegram/phone/resend', { flow_id: activePhoneFlow })
+      .then(function (ans) {
+        btn.disabled = false;
+        if (!ans.ok) { result.textContent = ans.error; result.className = 'error'; return; }
+        result.textContent = 'Code re-sent via ' + ans.delivery_type + '.';
+        result.className = 'ok';
+      })
+      .catch(function (err) {
+        btn.disabled = false;
+        result.textContent = friendly(err, 'The addon did not answer.');
+        result.className = 'error';
+      });
+  });
+
+  document.getElementById('tg-verify-phone').addEventListener('click', function () {
+    if (!activePhoneFlow) return;
+    var code = document.getElementById('tg-code').value;
+    var pw = document.getElementById('tg-phone-password');
+    result.textContent = 'Verifying code…';
+    result.className = 'hint';
+    post('/setup/telegram/phone/verify', { flow_id: activePhoneFlow, code: code, password: pw.value })
+      .then(function (ans) {
+        if (!ans.ok) { result.textContent = ans.error; result.className = 'error'; return; }
+        if (ans.need_2fa) {
+          document.getElementById('tg-phone-2fa-wrap').hidden = false;
+          result.textContent = 'Two-Step Verification is enabled. Enter your password and click Verify code again.';
+          result.className = 'hint';
+          pw.focus();
+          return;
+        }
+        pw.value = '';
+        document.getElementById('tg-phone-box').hidden = true;
+        document.getElementById('token_ref').value = ans.ref;
+        signedIn(ans.username);
+        document.getElementById('test').click();
+      })
+      .catch(function (err) {
+        result.textContent = friendly(err, 'The addon did not answer.');
+        result.className = 'error';
+      });
+  });
+
   var scrobbleEnabled = document.getElementById('scrobble_enabled');
   var scrobbleSlider = document.getElementById('scrobble_percent');
   var scrobbleVal = document.getElementById('scrobble-val');
@@ -309,6 +640,11 @@
     scrobbleSlider.addEventListener('input', function () {
       scrobbleVal.textContent = this.value + '%';
     });
+  }
+
+  // When editing an existing Telegram server, automatically load its channel checklist.
+  if (form.dataset.slug && kind() === 'telegram') {
+    document.getElementById('test').click();
   }
 })();
 </script>

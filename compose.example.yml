@@ -1,15 +1,9 @@
 services:
   bitchord-selfhosted-addon:
-    image: ghcr.io/rairulyle/bitchord-selfhosted-addon:latest
+    build: .
+    container_name: bitchord-selfhosted-addon
     ports:
-      - "8080:8080"
+      - "31993:8080"
     volumes:
-      - </path/to/your/data>:/data
+      - ./data:/data
     restart: unless-stopped
-    networks:
-      - proxy
-
-networks:
-  proxy:
-    external: true
-    name: replace-with-your-reverse-proxy-network

@@ -11,6 +11,7 @@ import (
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/plex"
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/store"
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/subsonic"
+	"github.com/rairulyle/bitchord-selfhosted-addon/internal/telegram"
 )
 
 type Probe struct {
@@ -25,6 +26,9 @@ func (r *Registry) Probe(ctx context.Context, server store.Server) (Probe, error
 	backend, err := NewBackend(server, r.clientIDNow(), r.opts.Version, r.opts.Log)
 	if err != nil {
 		return Probe{}, err
+	}
+	if closer, ok := backend.(interface{ Close() }); ok {
+		defer closer.Close()
 	}
 	libraries, err := backend.Libraries(ctx)
 	if err != nil {
@@ -158,4 +162,36 @@ func (r *Registry) reachable(ctx context.Context, address, token string) bool {
 	client := plex.New(plex.Options{BaseURL: address, Token: token, ClientID: r.clientIDNow(), HeaderTimeout: r.opts.ProbeTimeout, CallTimeout: r.opts.ProbeTimeout})
 	_, err := client.Version(ctx)
 	return err == nil
+}
+
+func (r *Registry) TelegramStartPhone(ctx context.Context, apiID int, apiHash, phone string) (telegram.PhoneChallenge, error) {
+	return r.tgAuth.StartPhone(ctx, apiID, apiHash, phone)
+}
+
+func (r *Registry) TelegramResendPhone(ctx context.Context, flowID string) (telegram.PhoneChallenge, error) {
+	return r.tgAuth.ResendPhone(ctx, flowID)
+}
+
+func (r *Registry) TelegramVerifyPhone(ctx context.Context, flowID, code, password string) (Account, error) {
+	acc, err := r.tgAuth.VerifyPhone(ctx, flowID, code, password)
+	if err != nil {
+		return Account{}, err
+	}
+	return Account{Token: acc.Token, Username: acc.Username}, nil
+}
+
+func (r *Registry) TelegramStartQR(ctx context.Context, apiID int, apiHash string) (string, telegram.QRStatus, error) {
+	return r.tgAuth.StartQR(ctx, apiID, apiHash)
+}
+
+func (r *Registry) TelegramPollQR(flowID string) (telegram.QRStatus, bool) {
+	return r.tgAuth.PollQR(flowID)
+}
+
+func (r *Registry) TelegramVerifyQRPassword(ctx context.Context, flowID, password string) (Account, error) {
+	acc, err := r.tgAuth.VerifyQRPassword(ctx, flowID, password)
+	if err != nil {
+		return Account{}, err
+	}
+	return Account{Token: acc.Token, Username: acc.Username}, nil
 }

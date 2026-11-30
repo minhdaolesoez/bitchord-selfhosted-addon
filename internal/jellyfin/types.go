@@ -31,6 +31,7 @@ type Item struct {
 type MediaSource struct {
 	Container    string        `json:"Container"`
 	Bitrate      int           `json:"Bitrate"`
+	Size         int64         `json:"Size"`
 	MediaStreams []MediaStream `json:"MediaStreams"`
 }
 
@@ -74,6 +75,7 @@ func (i Item) convert() media.Track {
 	out.BitrateKbps = (cmp.Or(stream.BitRate, source.Bitrate) + 500) / 1000
 	out.SampleRate = stream.SampleRate
 	out.BitDepth = stream.BitDepth
+	out.SizeBytes = source.Size
 	out.FileRef = FilePath(i.ID)
 	return out
 }

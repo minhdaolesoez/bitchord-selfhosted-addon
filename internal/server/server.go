@@ -94,14 +94,38 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /{slug}/{secret}/stream/{id}", s.guard(s.stream))
 	mux.HandleFunc("GET /{slug}/{secret}/file/{id}", s.guard(s.file))
 	mux.HandleFunc("GET /{slug}/{secret}/art/{id}", s.guard(s.art))
+	mux.HandleFunc("GET /{slug}/{secret}/dav", s.guard(s.webdavNative))
+	mux.HandleFunc("GET /{slug}/{secret}/dav/{rest...}", s.guard(s.webdavNative))
+	mux.HandleFunc("PROPFIND /{slug}/{secret}/dav", s.guard(s.webdavNative))
+	mux.HandleFunc("PROPFIND /{slug}/{secret}/dav/{rest...}", s.guard(s.webdavNative))
+	mux.HandleFunc("OPTIONS /{slug}/{secret}/dav", s.guard(s.webdavOptions))
+	mux.HandleFunc("OPTIONS /{slug}/{secret}/dav/{rest...}", s.guard(s.webdavOptions))
+	mux.HandleFunc("GET /{slug}/{secret}/dav-wav", s.guard(s.webdavWAV))
+	mux.HandleFunc("GET /{slug}/{secret}/dav-wav/{rest...}", s.guard(s.webdavWAV))
+	mux.HandleFunc("PROPFIND /{slug}/{secret}/dav-wav", s.guard(s.webdavWAV))
+	mux.HandleFunc("PROPFIND /{slug}/{secret}/dav-wav/{rest...}", s.guard(s.webdavWAV))
+	mux.HandleFunc("OPTIONS /{slug}/{secret}/dav-wav", s.guard(s.webdavOptions))
+	mux.HandleFunc("OPTIONS /{slug}/{secret}/dav-wav/{rest...}", s.guard(s.webdavOptions))
 	mux.HandleFunc("OPTIONS /{slug}/{secret}/{rest...}", s.guard(s.preflight))
 	mux.HandleFunc("/", quiet404)
 	return s.logged(cors(cleanOnly(mux)))
 }
 
+func isCleanWebDAVCollection(p string) bool {
+	if !strings.HasSuffix(p, "/") || len(p) <= 1 {
+		return false
+	}
+	trimmed := strings.TrimSuffix(p, "/")
+	if path.Clean(trimmed) != trimmed {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(trimmed, "/"), "/")
+	return len(parts) >= 3 && (parts[2] == "dav" || parts[2] == "dav-wav")
+}
+
 func cleanOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if path.Clean(r.URL.Path) != r.URL.Path {
+		if path.Clean(r.URL.Path) != r.URL.Path && !isCleanWebDAVCollection(r.URL.Path) {
 			quiet404(w, r)
 			return
 		}
@@ -216,9 +240,10 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, src source) {
 	started := time.Now()
 	query := r.URL.Query().Get("q")
 	found := src.Library.Find(query, searchLimit)
+	wavMode := src.StreamWAV() || strings.EqualFold(r.URL.Query().Get("format"), "wav")
 	tracks := make([]trackJSON, len(found.Tracks))
 	for i, track := range found.Tracks {
-		tracks[i] = toTrackJSON(src.base, track)
+		tracks[i] = toTrackJSONMode(src.base, track, wavMode)
 	}
 	logSearch(src.Log, query, found, time.Since(started))
 	writeJSON(w, searchJSON{Tracks: tracks, Albums: []any{}, Artists: []any{}, Playlists: []any{}})
@@ -315,7 +340,7 @@ func (s *server) logged(next http.Handler) http.Handler {
 	})
 }
 
-var slugPattern = regexp.MustCompile(`^(plex|jellyfin|navidrome)-[1-9][0-9]*$`)
+var slugPattern = regexp.MustCompile(`^(plex|jellyfin|navidrome|telegram)-[1-9][0-9]*$`)
 
 // redact keeps a slug and masks the segment after it. A first segment that
 // is not a slug is masked too, since a client on a 0.4 URL sends the secret
@@ -325,10 +350,16 @@ func redact(p, secret string) string {
 	if p == "/health" || p == "/" {
 		return p
 	}
-	if path.Clean(p) != p {
+	trailing := false
+	check := p
+	if isCleanWebDAVCollection(p) {
+		trailing = true
+		check = strings.TrimSuffix(p, "/")
+	}
+	if path.Clean(check) != check {
 		return "/***"
 	}
-	segments := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	segments := strings.Split(strings.TrimPrefix(check, "/"), "/")
 	if len(segments) > 1 && slugPattern.MatchString(segments[0]) {
 		segments[1] = "***"
 	} else {
@@ -341,5 +372,9 @@ func redact(p, secret string) string {
 			}
 		}
 	}
-	return "/" + strings.Join(segments, "/")
+	out := "/" + strings.Join(segments, "/")
+	if trailing {
+		out += "/"
+	}
+	return out
 }

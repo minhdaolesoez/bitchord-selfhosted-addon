@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"syscall"
@@ -111,7 +112,7 @@ func serve(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Lo
 	if err != nil {
 		return err
 	}
-	reg := registry.New(snapshot, registry.Options{Interval: cfg.RefreshInterval, Version: version, Log: log})
+	reg := registry.New(snapshot, registry.Options{Interval: cfg.RefreshInterval, Version: version, DataDir: filepath.Dir(st.Path()), Log: log})
 	mux := http.NewServeMux()
 	admin := setup.New(setup.Options{Store: st, Registry: reg, Version: version, Log: log})
 	// The registry stops first so a pending sign-out never waits on a token a

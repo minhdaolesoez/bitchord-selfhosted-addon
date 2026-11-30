@@ -11,6 +11,7 @@ import (
 
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/media"
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/store"
+	"github.com/rairulyle/bitchord-selfhosted-addon/internal/wavstream"
 )
 
 var (
@@ -23,29 +24,122 @@ func (s *server) file(w http.ResponseWriter, r *http.Request, src source) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	track, status := s.resolve(r, src)
+	track, ext, status := s.resolveRef(r, src)
 	if status != http.StatusOK {
 		w.WriteHeader(status)
 		return
 	}
-	header := http.Header{}
-	for _, name := range forwardedRequestHeaders {
-		if value := r.Header.Get(name); value != "" {
-			header.Set(name, value)
+	s.serveTrackAudio(w, r, src, track, wantsWAV(r, src, ext))
+}
+
+type counterWriter struct {
+	io.Writer
+	bytes  int64
+	failed bool
+}
+
+func (c *counterWriter) Write(p []byte) (int, error) {
+	n, err := c.Writer.Write(p)
+	c.bytes += int64(n)
+	if err != nil {
+		c.failed = true
+	}
+	return n, err
+}
+
+func (s *server) serveTrackAudio(w http.ResponseWriter, r *http.Request, src source, track media.Track, wavRequested bool) {
+	// Native passthrough when WAV is not requested, or when the source track is already WAV.
+	if !wavRequested || media.IsWAV(track) {
+		header := http.Header{}
+		for _, name := range forwardedRequestHeaders {
+			if value := r.Header.Get(name); value != "" {
+				header.Set(name, value)
+			}
 		}
+		started := time.Now()
+		sent := pipe(w, r, src, func() (*http.Response, error) {
+			resp, err := src.Backend.OpenFile(r.Context(), track, r.Method, header)
+			if err == nil && resp != nil && wavRequested {
+				resp.Header.Set("Content-Type", "audio/wav")
+			}
+			return resp, err
+		}, "")
+		switch {
+		case sent.ended == "":
+		case r.Method == http.MethodHead:
+			src.Log.Debug("probe", "id", track.ID, "track", label(track), "status", sent.status)
+		default:
+			src.Log.Info("play", "id", track.ID, "track", label(track), "range", r.Header.Get("Range"),
+				"status", sent.status, "bytes", sent.bytes, "ended", sent.ended, "took", time.Since(started).String())
+		}
+		return
 	}
+
+	// On-the-fly transcoding of non-WAV source into lossless PCM WAV.
+	if !wavstream.Available() {
+		src.Log.Error("wav transcoding requested, but ffmpeg is not installed")
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+
+	if r.Method == http.MethodHead {
+		probeResp, err := src.Backend.OpenFile(r.Context(), track, http.MethodHead, http.Header{})
+		switch {
+		case errors.Is(err, media.ErrNotFound):
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case err != nil:
+			logFailure(r, src, err)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		probeResp.Body.Close()
+		if probeResp.StatusCode != http.StatusOK && probeResp.StatusCode != http.StatusPartialContent {
+			src.Log.Error("upstream answered the byte request badly", "status", probeResp.StatusCode)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/wav")
+		w.WriteHeader(http.StatusOK)
+		src.Log.Debug("probe", "id", track.ID, "track", label(track), "status", http.StatusOK, "format", "wav")
+		return
+	}
+
 	started := time.Now()
-	sent := pipe(w, r, src, func() (*http.Response, error) {
-		return src.Backend.OpenFile(r.Context(), track, r.Method, header)
-	}, "")
+	upstream, err := src.Backend.OpenFile(r.Context(), track, http.MethodGet, http.Header{})
 	switch {
-	case sent.ended == "":
-	case r.Method == http.MethodHead:
-		src.Log.Debug("probe", "id", track.ID, "track", label(track), "status", sent.status)
-	default:
-		src.Log.Info("play", "id", track.ID, "track", label(track), "range", r.Header.Get("Range"),
-			"status", sent.status, "bytes", sent.bytes, "ended", sent.ended, "took", time.Since(started).String())
+	case errors.Is(err, media.ErrNotFound):
+		w.WriteHeader(http.StatusNotFound)
+		return
+	case err != nil:
+		logFailure(r, src, err)
+		w.WriteHeader(http.StatusBadGateway)
+		return
 	}
+	defer upstream.Body.Close()
+
+	if upstream.StatusCode != http.StatusOK && upstream.StatusCode != http.StatusPartialContent {
+		src.Log.Error("upstream answered the byte request badly", "status", upstream.StatusCode)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+
+	w.Header().Set("Content-Type", "audio/wav")
+	w.WriteHeader(http.StatusOK)
+
+	cw := &counterWriter{Writer: w}
+	err = wavstream.Transcode(r.Context(), upstream.Body, track.BitDepth, track.SampleRate, cw)
+	ended := "complete"
+	switch {
+	case err == nil:
+	case cw.failed || r.Context().Err() != nil:
+		ended = "client left"
+	default:
+		ended = "transcode error"
+		src.Log.Debug("wav stream ended early", "error", err.Error())
+	}
+	src.Log.Info("play", "id", track.ID, "track", label(track), "format", "wav", "transcoded", true,
+		"status", http.StatusOK, "bytes", cw.bytes, "ended", ended, "took", time.Since(started).String())
 }
 
 var errUnsigned = errors.New("the link is not signed")

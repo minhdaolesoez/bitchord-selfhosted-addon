@@ -250,6 +250,10 @@ func (ix *Index) Get(id string) (media.Track, bool) {
 	return ix.tracks[i], true
 }
 
+func (ix *Index) Tracks() []media.Track {
+	return slices.Clone(ix.tracks)
+}
+
 var tokenSynonyms = map[string][]string{
 	"ft":         {"feat", "featuring"},
 	"feat":       {"ft", "featuring"},

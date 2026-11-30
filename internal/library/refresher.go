@@ -103,6 +103,14 @@ func (l *Library) Get(id string) (media.Track, bool) {
 	return ix.Get(id)
 }
 
+func (l *Library) Tracks() []media.Track {
+	ix := l.index.Load()
+	if ix == nil {
+		return nil
+	}
+	return ix.Tracks()
+}
+
 // ManualTimeout bounds a refresh started by hand or by a webhook.
 const ManualTimeout = 10 * time.Minute
 

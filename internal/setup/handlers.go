@@ -22,6 +22,7 @@ import (
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/media"
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/registry"
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/store"
+	"github.com/rairulyle/bitchord-selfhosted-addon/internal/telegram"
 )
 
 const (
@@ -365,6 +366,7 @@ func (a *app) editServerForm(w http.ResponseWriter, r *http.Request) {
 	view := a.formView(r, "Edit "+registry.DisplayName(kindName(server.Kind), server.Label))
 	view.Editing, view.Slug, view.Kind, view.KindName = true, server.Slug, server.Kind, kindName(server.Kind)
 	view.Label, view.URL, view.Library, view.LibraryName, view.Account, view.Auth, view.Enabled = server.Label, server.URL, server.Library, server.LibraryName, server.Account, server.Auth, server.Enabled
+	view.StreamWAV = server.StreamWAV
 	view.ScrobblePercent = server.ScrobblePercent
 	view.SyncInterval = server.SyncInterval
 	view.Action = "/setup/servers/" + server.Slug
@@ -380,11 +382,13 @@ type submitted struct {
 	tokenRef        string
 	library         string
 	enabled         bool
+	streamWAV       bool
 	scrobblePercent int
 	syncInterval    string
 }
 
 func readSubmitted(r *http.Request) submitted {
+	_ = r.ParseForm()
 	scrobblePercent := -1
 	if r.PostFormValue("scrobble_enabled") != "" {
 		scrobblePercent = 50
@@ -394,14 +398,29 @@ func readSubmitted(r *http.Request) submitted {
 			}
 		}
 	}
+	kind := store.Kind(r.PostFormValue("kind"))
+	lib := r.PostFormValue("library")
+	if kind == store.Telegram && r.PostFormValue("tg_channels_ui") == "1" {
+		var parts []string
+		for _, ch := range r.PostForm["channels"] {
+			if trimmed := strings.TrimSpace(ch); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+		if custom := strings.TrimSpace(r.PostFormValue("custom_channels")); custom != "" {
+			parts = append(parts, custom)
+		}
+		lib = strings.Join(parts, ",")
+	}
 	return submitted{
-		kind:            store.Kind(r.PostFormValue("kind")),
+		kind:            kind,
 		label:           strings.TrimSpace(r.PostFormValue("label")),
 		url:             strings.TrimRight(strings.TrimSpace(r.PostFormValue("url")), "/"),
 		token:           strings.TrimSpace(r.PostFormValue("token")),
 		tokenRef:        r.PostFormValue("token_ref"),
-		library:         r.PostFormValue("library"),
+		library:         lib,
 		enabled:         r.PostFormValue("enabled") != "",
+		streamWAV:       r.PostFormValue("stream_wav") != "",
 		scrobblePercent: scrobblePercent,
 		syncInterval:    strings.TrimSpace(r.PostFormValue("sync_interval")),
 	}
@@ -435,6 +454,19 @@ func (a *app) updateServer(w http.ResponseWriter, r *http.Request) {
 	}
 	form := readSubmitted(r)
 	form.kind = existing.Kind
+	if existing.Kind == store.Telegram && r.PostFormValue("tg_channels_ui") == "1" {
+		// Re-parse channels when editing a Telegram server whose kind came from existing.Kind.
+		var parts []string
+		for _, ch := range r.PostForm["channels"] {
+			if trimmed := strings.TrimSpace(ch); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+		if custom := strings.TrimSpace(r.PostFormValue("custom_channels")); custom != "" {
+			parts = append(parts, custom)
+		}
+		form.library = strings.Join(parts, ",")
+	}
 	view := a.formView(r, "Edit "+registry.DisplayName(kindName(existing.Kind), existing.Label))
 	view.Editing, view.Slug, view.Action, view.Account = true, slug, "/setup/servers/"+slug, existing.Account
 	if form.library == existing.Library {
@@ -474,7 +506,11 @@ func (a *app) resolveServer(ctx context.Context, form submitted, existing store.
 	}()
 	server = existing
 	server.Label, server.URL, server.Enabled = form.label, form.url, form.enabled
+	server.StreamWAV = form.streamWAV
 	server.SyncInterval = form.syncInterval
+	if server.Kind == store.Telegram && server.URL == "" {
+		server.URL = telegram.DefaultURL
+	}
 	if form.kind == store.Navidrome {
 		server.ScrobblePercent = form.scrobblePercent
 	}
@@ -495,7 +531,12 @@ func (a *app) resolveServer(ctx context.Context, form submitted, existing store.
 			return server, giveBack, fmt.Errorf("the sign-in belongs to %s, not %s; sign in again", kindName(pending.kind), kindName(server.Kind))
 		}
 		server.Token, server.Account, server.DeviceID = pending.token, pending.account, pending.deviceID
-		server.Auth = map[store.Kind]store.Auth{store.Plex: store.AuthPlexSignIn, store.Jellyfin: store.AuthJellyfinSignIn, store.Navidrome: store.AuthNavidromeSignIn}[server.Kind]
+		server.Auth = map[store.Kind]store.Auth{
+			store.Plex:      store.AuthPlexSignIn,
+			store.Jellyfin:  store.AuthJellyfinSignIn,
+			store.Navidrome: store.AuthNavidromeSignIn,
+			store.Telegram:  store.AuthTelegramSignIn,
+		}[server.Kind]
 	case form.token != "":
 		server.Token, server.Account, server.DeviceID, server.Auth = form.token, "", "", store.AuthToken
 	case existing.Token == "":
@@ -513,22 +554,54 @@ func (a *app) resolveServer(ctx context.Context, form submitted, existing store.
 	}
 	server.Library, server.LibraryName = "", ""
 	if form.library != "" {
-		match := false
-		for _, library := range probe.Libraries {
-			if form.library == library.ID || form.library == library.Name {
-				server.Library, server.LibraryName, match = library.ID, library.Name, true
+		if server.Kind == store.Telegram {
+			ids, names := resolveTelegramChannels(form.library, probe.Libraries)
+			if len(ids) == 0 {
+				return server, giveBack, errors.New("select at least one valid Telegram channel or leave empty for all channels")
 			}
-		}
-		if !match {
-			return server, giveBack, errors.New("the server has no music library with that name")
+			server.Library = strings.Join(ids, ",")
+			server.LibraryName = strings.Join(names, ", ")
+		} else {
+			match := false
+			for _, library := range probe.Libraries {
+				if form.library == library.ID || form.library == library.Name {
+					server.Library, server.LibraryName, match = library.ID, library.Name, true
+				}
+			}
+			if !match {
+				return server, giveBack, errors.New("the server has no music library with that name")
+			}
 		}
 	}
 	return server, giveBack, nil
 }
 
+func resolveTelegramChannels(raw string, known []media.Library) (ids, names []string) {
+	tokens := telegram.ParseChannelFilter(raw)
+	for _, tok := range tokens {
+		matched := false
+		for _, lib := range known {
+			if tok == lib.ID || strings.EqualFold(tok, lib.Name) || (strings.HasPrefix(tok, "@") && strings.Contains(strings.ToLower(lib.Name), "("+strings.ToLower(tok)+")")) {
+				if !slices.Contains(ids, lib.ID) {
+					ids = append(ids, lib.ID)
+					names = append(names, lib.Name)
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched && tok != "" && !slices.Contains(ids, tok) {
+			ids = append(ids, tok)
+			names = append(names, tok)
+		}
+	}
+	return ids, names
+}
+
 func (a *app) renderServerError(w http.ResponseWriter, r *http.Request, view serverFormView, form submitted, err error) {
 	view.Error = err.Error()
 	view.Kind, view.KindName, view.Label, view.URL, view.Library, view.Enabled = form.kind, kindName(form.kind), form.label, form.url, form.library, form.enabled
+	view.StreamWAV = form.streamWAV
 	view.ScrobblePercent = form.scrobblePercent
 	view.SyncInterval = form.syncInterval
 	a.render(w, r, http.StatusBadRequest, "server", view)
@@ -757,6 +830,9 @@ func (a *app) testServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.URL = strings.TrimRight(strings.TrimSpace(req.URL), "/")
+	if req.Kind == store.Telegram && req.URL == "" {
+		req.URL = telegram.DefaultURL
+	}
 	if err := store.ValidateSubmittedServerURL(req.URL); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
@@ -937,6 +1013,168 @@ func (a *app) navidromeSignIn(w http.ResponseWriter, r *http.Request) {
 	a.signins.reset(req.URL)
 	ref := a.refs.put(store.Navidrome, account.Token, account.Username, "")
 	a.Log.Info("navidrome sign-in completed", "host", hostOf(req.URL), "username", account.Username)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": account.Username, "ref": ref})
+}
+
+type telegramPhoneStartRequest struct {
+	APIID   int    `json:"api_id"`
+	APIHash string `json:"api_hash"`
+	Phone   string `json:"phone"`
+}
+
+func (a *app) telegramPhoneStart(w http.ResponseWriter, r *http.Request) {
+	var req telegramPhoneStartRequest
+	if err := readJSON(r, &req); err != nil {
+		jsonError(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	peer := "tg:" + peerAddress(r)
+	if !a.signins.attempt(peer) {
+		jsonError(w, http.StatusTooManyRequests, "too many sign-in attempts, try again in a minute")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
+	defer cancel()
+	challenge, err := a.Registry.TelegramStartPhone(ctx, req.APIID, req.APIHash, req.Phone)
+	if err != nil {
+		a.signins.forgive(peer)
+		jsonError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"flow_id":       challenge.FlowID,
+		"delivery_type": challenge.DeliveryType,
+		"timeout_sec":   challenge.TimeoutSec,
+	})
+}
+
+func (a *app) telegramPhoneResend(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		FlowID string `json:"flow_id"`
+	}
+	if err := readJSON(r, &req); err != nil || req.FlowID == "" {
+		jsonError(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
+	defer cancel()
+	challenge, err := a.Registry.TelegramResendPhone(ctx, req.FlowID)
+	if err != nil {
+		jsonError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"flow_id":       challenge.FlowID,
+		"delivery_type": challenge.DeliveryType,
+		"timeout_sec":   challenge.TimeoutSec,
+	})
+}
+
+type telegramPhoneVerifyRequest struct {
+	FlowID   string `json:"flow_id"`
+	Code     string `json:"code"`
+	Password string `json:"password"`
+}
+
+func (a *app) telegramPhoneVerify(w http.ResponseWriter, r *http.Request) {
+	var req telegramPhoneVerifyRequest
+	if err := readJSON(r, &req); err != nil || req.FlowID == "" {
+		jsonError(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
+	defer cancel()
+	account, err := a.Registry.TelegramVerifyPhone(ctx, req.FlowID, req.Code, req.Password)
+	if errors.Is(err, telegram.Err2FARequired) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "need_2fa": true})
+		return
+	}
+	if err != nil {
+		jsonError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	a.signins.reset("tg:" + peerAddress(r))
+	ref := a.refs.put(store.Telegram, account.Token, account.Username, "")
+	a.Log.Info("telegram phone sign-in completed", "account", account.Username)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": account.Username, "ref": ref})
+}
+
+type telegramQRStartRequest struct {
+	APIID   int    `json:"api_id"`
+	APIHash string `json:"api_hash"`
+}
+
+func (a *app) telegramQRStart(w http.ResponseWriter, r *http.Request) {
+	var req telegramQRStartRequest
+	if err := readJSON(r, &req); err != nil {
+		jsonError(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
+	defer cancel()
+	flowID, st, err := a.Registry.TelegramStartQR(ctx, req.APIID, req.APIHash)
+	if err != nil {
+		jsonError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"flow_id":   flowID,
+		"state":     st.State,
+		"login_url": st.LoginURL,
+		"qr_svg":    st.QRSVG,
+	})
+}
+
+func (a *app) telegramQRPoll(w http.ResponseWriter, r *http.Request) {
+	flowID := r.PathValue("id")
+	st, ok := a.Registry.TelegramPollQR(flowID)
+	if !ok {
+		jsonError(w, http.StatusGone, "the QR sign-in expired, start over")
+		return
+	}
+	switch st.State {
+	case "failed":
+		jsonError(w, http.StatusBadGateway, cmp.Or(st.Error, "QR sign-in failed"))
+	case "authorized":
+		ref := a.refs.put(store.Telegram, st.Token, st.Username, "")
+		a.Log.Info("telegram QR sign-in completed", "account", st.Username)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"state":    "authorized",
+			"username": st.Username,
+			"ref":      ref,
+		})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"state":     st.State,
+			"login_url": st.LoginURL,
+			"qr_svg":    st.QRSVG,
+		})
+	}
+}
+
+func (a *app) telegramQRPassword(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		FlowID   string `json:"flow_id"`
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &req); err != nil || req.FlowID == "" {
+		jsonError(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
+	defer cancel()
+	account, err := a.Registry.TelegramVerifyQRPassword(ctx, req.FlowID, req.Password)
+	if err != nil {
+		jsonError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	ref := a.refs.put(store.Telegram, account.Token, account.Username, "")
+	a.Log.Info("telegram QR+2FA sign-in completed", "account", account.Username)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": account.Username, "ref": ref})
 }
 

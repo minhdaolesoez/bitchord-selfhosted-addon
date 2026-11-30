@@ -57,6 +57,7 @@ var kindOptions = []kindOption{
 	{store.Plex, "Plex"},
 	{store.Jellyfin, "Jellyfin"},
 	{store.Navidrome, "Navidrome / Subsonic"},
+	{store.Telegram, "Telegram"},
 }
 
 func kindName(kind store.Kind) string {
@@ -67,33 +68,40 @@ func kindName(kind store.Kind) string {
 		return "Jellyfin"
 	case store.Navidrome:
 		return "Navidrome"
+	case store.Telegram:
+		return "Telegram"
 	default:
 		return string(kind)
 	}
 }
 
 type serverCard struct {
-	Slug          string
-	Name          string
-	Kind          string
-	Host          string
-	ServerURL     string
-	Library       string
-	URL           string
-	MaskedURL     string
-	SyncURL       string
-	MaskedSyncURL string
-	SyncInterval  string
-	Account       string
-	Auth          store.Auth
-	Enabled       bool
-	Running       bool
-	Status        registry.Status
-	ScanDuration  string
-	Checked       string
-	Online        bool
-	ScrobbleInfo  string
-	Problems      string
+	Slug               string
+	Name               string
+	Kind               string
+	Host               string
+	ServerURL          string
+	Library            string
+	URL                string
+	MaskedURL          string
+	WebDAVURL          string
+	MaskedWebDAVURL    string
+	WebDAVWAVURL       string
+	MaskedWebDAVWAVURL string
+	SyncURL            string
+	MaskedSyncURL      string
+	SyncInterval       string
+	StreamMode         string
+	Account            string
+	Auth               store.Auth
+	Enabled            bool
+	Running            bool
+	Status             registry.Status
+	ScanDuration       string
+	Checked            string
+	Online             bool
+	ScrobbleInfo       string
+	Problems           string
 }
 
 type ActivityView struct {
@@ -146,11 +154,22 @@ func (a *app) overviewView(r *http.Request, snapshot store.Snapshot) overviewVie
 			Host: hostOf(server.URL), ServerURL: server.URL, Library: cmp.Or(server.LibraryName, server.Library), Account: server.Account, Auth: server.Auth, Enabled: server.Enabled,
 		}
 		if card.Library == "" {
-			card.Library = "All music"
+			if server.Kind == store.Telegram {
+				card.Library = "All channels"
+			} else {
+				card.Library = "All music"
+			}
+		}
+		if server.StreamWAV {
+			card.StreamMode = "Lossless WAV (.wav)"
 		}
 		if snapshot.PublicURL != "" {
 			card.URL = snapshot.PublicURL + "/" + server.Slug + "/" + snapshot.Secret
 			card.MaskedURL = snapshot.PublicURL + "/" + server.Slug + "/••••••••••"
+			card.WebDAVURL = snapshot.PublicURL + "/" + server.Slug + "/" + snapshot.Secret + "/dav/"
+			card.MaskedWebDAVURL = snapshot.PublicURL + "/" + server.Slug + "/••••••••••/dav/"
+			card.WebDAVWAVURL = snapshot.PublicURL + "/" + server.Slug + "/" + snapshot.Secret + "/dav-wav/"
+			card.MaskedWebDAVWAVURL = snapshot.PublicURL + "/" + server.Slug + "/••••••••••/dav-wav/"
 			card.SyncURL = snapshot.PublicURL + "/" + server.Slug + "/" + snapshot.Secret + "/sync"
 			card.MaskedSyncURL = snapshot.PublicURL + "/" + server.Slug + "/••••••••••/sync"
 		}
@@ -245,6 +264,7 @@ type serverFormView struct {
 	Account         string
 	Auth            store.Auth
 	Enabled         bool
+	StreamWAV       bool
 	ScrobblePercent int
 	Libraries       []media.Library
 	Kinds           []kindOption

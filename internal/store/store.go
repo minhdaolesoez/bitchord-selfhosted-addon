@@ -30,9 +30,10 @@ const (
 	Plex      Kind = "plex"
 	Jellyfin  Kind = "jellyfin"
 	Navidrome Kind = "navidrome"
+	Telegram  Kind = "telegram"
 )
 
-var Kinds = []Kind{Plex, Jellyfin, Navidrome}
+var Kinds = []Kind{Plex, Jellyfin, Navidrome, Telegram}
 
 type Auth string
 
@@ -41,6 +42,7 @@ const (
 	AuthPlexSignIn      Auth = "plex-signin"
 	AuthJellyfinSignIn  Auth = "jellyfin-signin"
 	AuthNavidromeSignIn Auth = "navidrome-signin"
+	AuthTelegramSignIn  Auth = "telegram-signin"
 )
 
 type Server struct {
@@ -56,6 +58,7 @@ type Server struct {
 	LibraryName     string    `json:"library_name,omitempty"`
 	SyncInterval    string    `json:"sync_interval,omitempty"`
 	ScrobblePercent int       `json:"scrobble_percent,omitempty"`
+	StreamWAV       bool      `json:"stream_wav,omitempty"`
 	Enabled         bool      `json:"enabled"`
 	Created         time.Time `json:"created"`
 }
@@ -308,7 +311,7 @@ func (s *Store) Restore(snap Snapshot) error {
 
 var ErrNoServer = errors.New("no such server")
 
-var slugPattern = regexp.MustCompile(`^(plex|jellyfin|navidrome)-[1-9][0-9]*$`)
+var slugPattern = regexp.MustCompile(`^(plex|jellyfin|navidrome|telegram)-[1-9][0-9]*$`)
 
 func nextSlug(kind Kind, servers []Server) string {
 	taken := map[string]bool{}

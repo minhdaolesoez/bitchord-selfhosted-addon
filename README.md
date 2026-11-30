@@ -1,7 +1,7 @@
 <h1 align="center">bitchord-selfhosted-addon</h1>
 
 <p align="center">
-  Play your own Plex, Jellyfin and Navidrome music libraries inside BitChord.
+  Play your own Plex, Jellyfin, Navidrome and Telegram music libraries inside BitChord — plus native &amp; on-the-fly WAV streaming and WebDAV.
 </p>
 
 <div align="center">
@@ -10,24 +10,22 @@
 
 ## 🎵 What it is
 
-A small self-hosted server that adds your Plex, Jellyfin and Navidrome music
-libraries to BitChord (Android) as sources. BitChord searches your library
-through the addon and streams your original files.
+A small self-hosted server that adds your **Plex**, **Jellyfin**, **Navidrome / Subsonic** and **Telegram** music libraries to BitChord (Android) as sources. BitChord searches your library through the addon and streams your original files (or uncompressed lossless PCM WAV). Every configured source is also exposed over **WebDAV** (`/{slug}/{secret}/dav/` for original files and `/{slug}/{secret}/dav-wav/` for WAV streams).
 
 BitChord prefers addons you add over its built-in sources, so when a song is
 in your library, your own copy plays.
 
 > [!IMPORTANT]
-> **You need your own Plex, Jellyfin or Navidrome server with your own music on it.**
-> This addon adds no music and is not a streaming service. If you don't run
-> Plex, Jellyfin or Navidrome, it has nothing to play, so you don't need it.
+> **You need your own Plex, Jellyfin, Navidrome server or Telegram music channels with your own music on them.**
+> This addon adds no music and is not a streaming service.
 
 ## ✨ Features
 
 - **Set up in the browser.** Open `/setup`, choose a password, add your
   servers, and copy each one's link into BitChord.
-- **Any number of servers.** Each Plex, Jellyfin or Navidrome server gets its
-  own link and shows up in BitChord as its own source.
+- **Any number of servers & Telegram channels.** Connect Plex, Jellyfin, Navidrome/Subsonic, and **Telegram** (with QR Code login, Phone login + SMS/Call resend, or existing `api_id:api_hash:TELEGRAM_SESSION` import, indexing one, multiple, or all of your music channels at once).
+- **WAV Streaming (`.wav` URL extension & per-server WAV mode).** Requesting `/{slug}/{secret}/file/{id}.wav` (or `/stream/{id}.wav`, `?format=wav`, or enabling **Stream as uncompressed WAV** on a server) streams native `.wav` tracks directly with HTTP `206` byte-range seeking and transcodes FLAC/ALAC/MP3/AAC/Opus/Atmos tracks to lossless PCM WAV on the fly via FFmpeg (`pcm_s16le` / `pcm_s24le` / `pcm_s32le`).
+- **Built-in WebDAV Server (`/dav/` & `/dav-wav/`).** Mount any Plex, Jellyfin, Navidrome, or Telegram library in Finder, Explorer, rclone, Symfonium, foobar2000, or VLC — either in original formats (`/dav/`) or as `.wav` streams (`/dav-wav/`).
 - **Fast, forgiving search.** The addon keeps a list of your tracks in
   memory, about 60–80 MB for 100,000 tracks. Search finishes the last word
   you typed, forgives a small typo in longer words, and knows abbreviations
@@ -37,7 +35,7 @@ in your library, your own copy plays.
   to jump to it and Escape to clear and close it.
 - **Original quality.** Your files are streamed as they are, with seeking.
 - **Sync webhooks.** Trigger instant library scans via webhooks from Plex, Jellyfin, Navidrome, or automation scripts.
-- **Private.** Your Plex, Jellyfin and Subsonic tokens never leave the addon,
+- **Private.** Your Plex, Jellyfin, Subsonic and Telegram sessions never leave the addon,
   and every link contains a secret. Optional app authentication can also
   require that requests come from the BitChord app.
 

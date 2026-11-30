@@ -175,6 +175,10 @@ func ValidateServer(server Server) error {
 		if server.Kind != Navidrome {
 			problems = append(problems, errors.New("only a Navidrome server can be signed in with a Navidrome account"))
 		}
+	case AuthTelegramSignIn:
+		if server.Kind != Telegram {
+			problems = append(problems, errors.New("only a Telegram server can be signed in with a Telegram account"))
+		}
 	default:
 		problems = append(problems, fmt.Errorf("unknown auth %q", server.Auth))
 	}

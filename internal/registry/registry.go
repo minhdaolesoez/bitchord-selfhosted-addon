@@ -19,11 +19,13 @@ import (
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/plex"
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/store"
 	"github.com/rairulyle/bitchord-selfhosted-addon/internal/subsonic"
+	"github.com/rairulyle/bitchord-selfhosted-addon/internal/telegram"
 )
 
 type Options struct {
 	Interval     time.Duration
 	Version      string
+	DataDir      string
 	Log          *slog.Logger
 	PlexTV       string
 	HTTP         *http.Client
@@ -50,6 +52,13 @@ type Entry struct {
 // URL is the server's address. A changed address starts a new entry, so it
 // never changes for the life of one.
 func (e *Entry) URL() string { return e.url }
+
+// StreamWAV reports whether this server is configured to serve WAV streams by default.
+func (e *Entry) StreamWAV() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.config.StreamWAV
+}
 
 // DisplayName is what BitChord shows: "Plex - Home", or "Plex" with no label.
 func (e *Entry) DisplayName() string {
@@ -92,6 +101,7 @@ const (
 type Registry struct {
 	opts               Options
 	clientID           string
+	tgAuth             *telegram.AuthManager
 	mu                 sync.RWMutex
 	entries            map[string]*Entry
 	pending            map[string]*handover
@@ -123,7 +133,7 @@ func (r *Registry) TokenInUse(slug, token string) (bool, <-chan struct{}) {
 	defer r.mu.RUnlock()
 	entry, running := r.entries[slug]
 	pending, starting := r.pending[slug]
-	used := running && entry.config.Token == token || starting && pending.next.config.Token == token
+	used := running && entry.configToken() == token || starting && pending.next.configToken() == token
 	return used, r.changed
 }
 
@@ -145,12 +155,23 @@ func New(snapshot store.Snapshot, o Options) *Registry {
 	if o.HandoverTimeout <= 0 {
 		o.HandoverTimeout = 30 * time.Second
 	}
-	r := &Registry{opts: o, clientID: snapshot.ClientID, entries: map[string]*Entry{}, pending: map[string]*handover{}, changed: make(chan struct{})}
+	r := &Registry{
+		opts:     o,
+		clientID: snapshot.ClientID,
+		tgAuth:   telegram.NewAuthManager(),
+		entries:  map[string]*Entry{},
+		pending:  map[string]*handover{},
+		changed:  make(chan struct{}),
+	}
 	r.Apply(snapshot)
 	return r
 }
 
 func NewBackend(server store.Server, clientID, version string, log *slog.Logger) (media.Backend, error) {
+	return newBackendWithDir(server, clientID, version, "", log)
+}
+
+func newBackendWithDir(server store.Server, clientID, version, dataDir string, log *slog.Logger) (media.Backend, error) {
 	switch server.Kind {
 	case store.Plex:
 		return plex.New(plex.Options{BaseURL: server.URL, Token: server.Token, ClientID: clientID, Log: log}), nil
@@ -163,6 +184,8 @@ func NewBackend(server store.Server, clientID, version string, log *slog.Logger)
 	case store.Navidrome:
 		username, password := subsonic.SplitCredential(server.Token)
 		return subsonic.New(subsonic.Options{BaseURL: server.URL, Username: username, Password: password, ScrobblePercent: server.ScrobblePercent, Log: log}), nil
+	case store.Telegram:
+		return telegram.New(telegram.Options{Token: server.Token, Slug: server.Slug, CacheDir: dataDir, Log: log}), nil
 	default:
 		return nil, fmt.Errorf("unknown server kind %q", server.Kind)
 	}
@@ -416,8 +439,16 @@ func (r *Registry) handOver(slug string, pending *handover) {
 }
 
 func (e *Entry) follow(server store.Server) {
-	e.setLabel(server.Label)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.Label = server.Label
 	e.config = server
+}
+
+func (e *Entry) configToken() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.config.Token
 }
 
 func (e *Entry) setLabel(label string) {
@@ -445,7 +476,7 @@ func (r *Registry) serverInterval(server store.Server) time.Duration {
 
 func (r *Registry) start(server store.Server) (*Entry, error) {
 	log := r.opts.Log.With("server", server.Slug, "source", string(server.Kind))
-	backend, err := NewBackend(server, r.clientID, r.opts.Version, log)
+	backend, err := newBackendWithDir(server, r.clientID, r.opts.Version, r.opts.DataDir, log)
 	if err != nil {
 		return nil, err
 	}
@@ -494,6 +525,9 @@ func (r *Registry) Stop() {
 	}
 	r.announceChange()
 	r.mu.Unlock()
+	if r.tgAuth != nil {
+		r.tgAuth.Close()
+	}
 	r.handovers.Wait()
 }
 
