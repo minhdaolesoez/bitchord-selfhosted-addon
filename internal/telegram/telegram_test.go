@@ -194,6 +194,7 @@ type fakeTransport struct {
 	files      map[int64][]byte
 	thumbs     map[int64][]byte
 	expireOnce atomic.Bool
+	floodOnce  atomic.Bool
 }
 
 func (f *fakeTransport) SelfUsername(context.Context) (string, error) { return "@music_owner", nil }
@@ -212,18 +213,24 @@ func (f *fakeTransport) ResolveUsername(_ context.Context, username string) (Cha
 }
 
 func (f *fakeTransport) HistoryPage(_ context.Context, ch ChannelInfo, offsetID, limit int) (HistoryBatchResult, error) {
+	if offsetID > 0 && f.floodOnce.CompareAndSwap(true, false) {
+		return HistoryBatchResult{}, tgerr.New(420, "FLOOD_WAIT_0")
+	}
 	maxItems := limit
 	if f.pageSize > 0 && f.pageSize < maxItems {
 		maxItems = f.pageSize
 	}
 	all := f.history[ch.ID]
 	var out []*tg.Message
-	minID := 0
+	minID, maxID := 0, 0
 	for _, m := range all {
 		if offsetID == 0 || m.ID < offsetID {
 			out = append(out, m)
 			if minID == 0 || m.ID < minID {
 				minID = m.ID
+			}
+			if m.ID > maxID {
+				maxID = m.ID
 			}
 			if len(out) >= maxItems {
 				break
@@ -234,6 +241,7 @@ func (f *fakeTransport) HistoryPage(_ context.Context, ch ChannelInfo, offsetID,
 		Messages: out,
 		RawCount: len(out),
 		MinID:    minID,
+		MaxID:    maxID,
 	}, nil
 }
 
@@ -367,6 +375,8 @@ func TestFullPaginationAcrossPartialSlicesAndWAVTagSniffing(t *testing.T) {
 	defer client.Close()
 	ctx := context.Background()
 
+	// Trigger a mid-scan FLOOD_WAIT (420) on page 2 to prove scanChannelIncremental waits and resumes!
+	tr.floodOnce.Store(true)
 	tracks, err := client.AllTracks(ctx, "1001, @chiasedammenhac")
 	if err != nil {
 		t.Fatalf("AllTracks: %v", err)

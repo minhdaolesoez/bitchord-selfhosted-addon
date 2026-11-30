@@ -307,8 +307,12 @@
     var customEl = document.getElementById('tg-custom-channels');
     if (!listEl) return;
 
-    var rawCurrent = customEl ? customEl.value : (form.dataset.library || '');
-    var selectedTokens = rawCurrent.split(/[,;\n\r]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    var checkedBoxes = Array.prototype.slice.call(listEl.querySelectorAll('input[name="channels"]:checked')).map(function (cb) { return cb.value.trim(); });
+    var rawCustom = customEl ? customEl.value : '';
+    var selectedTokens = checkedBoxes.concat(rawCustom.split(/[,;\n\r]+/).map(function (s) { return s.trim(); }).filter(Boolean));
+    if (selectedTokens.length === 0 && form.dataset.library && !listEl.querySelector('input[name="channels"]')) {
+      selectedTokens = form.dataset.library.split(/[,;\n\r]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+    }
     var matchedSet = {};
 
     listEl.innerHTML = '';
@@ -340,9 +344,8 @@
       listEl.appendChild(label);
     });
 
-    // Keep only unmatched custom tokens in the text box so checked items are not duplicated.
     if (customEl) {
-      var leftover = selectedTokens.filter(function (tok) { return !matchedSet[tok]; });
+      var leftover = rawCustom.split(/[,;\n\r]+/).map(function (s) { return s.trim(); }).filter(function (tok) { return tok && !matchedSet[tok]; });
       customEl.value = leftover.join(', ');
     }
   }
@@ -642,9 +645,11 @@
     });
   }
 
-  // When editing an existing Telegram server, automatically load its channel checklist.
-  if (form.dataset.slug && kind() === 'telegram') {
-    document.getElementById('test').click();
+  var refreshChBtn = document.getElementById('tg-refresh-channels');
+  if (refreshChBtn) {
+    refreshChBtn.addEventListener('click', function () {
+      document.getElementById('test').click();
+    });
   }
 })();
 </script>

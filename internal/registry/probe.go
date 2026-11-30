@@ -23,6 +23,14 @@ type Probe struct {
 // music libraries. Libraries is asked first because Plex answers /identity
 // without a token, so a bad token would otherwise pass.
 func (r *Registry) Probe(ctx context.Context, server store.Server) (Probe, error) {
+	if existing := r.matchingRunningBackend(server); existing != nil {
+		libraries, err := existing.Libraries(ctx)
+		if err != nil {
+			return Probe{}, err
+		}
+		version, _ := existing.Version(ctx)
+		return Probe{Version: version, Libraries: libraries}, nil
+	}
 	backend, err := NewBackend(server, r.clientIDNow(), r.opts.Version, r.opts.Log)
 	if err != nil {
 		return Probe{}, err
@@ -36,6 +44,20 @@ func (r *Registry) Probe(ctx context.Context, server store.Server) (Probe, error
 	}
 	version, _ := backend.Version(ctx)
 	return Probe{Version: version, Libraries: libraries}, nil
+}
+
+func (r *Registry) matchingRunningBackend(server store.Server) media.Backend {
+	if server.Token == "" {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, entry := range r.entries {
+		if entry.Kind == server.Kind && entry.URL() == server.URL && entry.configToken() == server.Token {
+			return entry.Backend
+		}
+	}
+	return nil
 }
 
 func (r *Registry) clientIDNow() string {

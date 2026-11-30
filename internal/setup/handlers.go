@@ -369,8 +369,28 @@ func (a *app) editServerForm(w http.ResponseWriter, r *http.Request) {
 	view.StreamWAV = server.StreamWAV
 	view.ScrobblePercent = server.ScrobblePercent
 	view.SyncInterval = server.SyncInterval
+	if server.Kind == store.Telegram {
+		view.SelectedChannels = splitStoredTelegramChannels(server.Library, server.LibraryName)
+	}
 	view.Action = "/setup/servers/" + server.Slug
 	a.render(w, r, http.StatusOK, "server", view)
+}
+
+func splitStoredTelegramChannels(rawIDs, rawNames string) []media.Library {
+	ids := telegram.ParseChannelFilter(rawIDs)
+	if len(ids) == 0 {
+		return nil
+	}
+	names := strings.Split(rawNames, ", ")
+	out := make([]media.Library, len(ids))
+	for i, id := range ids {
+		name := id
+		if len(names) == len(ids) && strings.TrimSpace(names[i]) != "" {
+			name = strings.TrimSpace(names[i])
+		}
+		out[i] = media.Library{ID: id, Name: name}
+	}
+	return out
 }
 
 // submitted is what the form posts, before any of it has been checked.

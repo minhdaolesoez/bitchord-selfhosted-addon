@@ -263,12 +263,13 @@ type serverFormView struct {
 	DefaultInterval string
 	Account         string
 	Auth            store.Auth
-	Enabled         bool
-	StreamWAV       bool
-	ScrobblePercent int
-	Libraries       []media.Library
-	Kinds           []kindOption
-	Action          string
+	Enabled          bool
+	StreamWAV        bool
+	ScrobblePercent  int
+	Libraries        []media.Library
+	SelectedChannels []media.Library
+	Kinds            []kindOption
+	Action           string
 }
 
 // OtherInterval is a stored sync interval the select has no option for, so
