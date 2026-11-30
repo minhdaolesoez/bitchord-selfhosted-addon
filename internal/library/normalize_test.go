@@ -17,6 +17,7 @@ func TestTokens(t *testing.T) {
 		"brackets":            {"[Alexandros] spit! (live)", []string{"alexandros", "spit", "live"}},
 		"compatibility forms": {"ＯＮＥ ＯＫ ＲＯＣＫ ﬁre", []string{"one", "ok", "rock", "fire"}},
 		"digits kept":         {"Punk Goes 90’s, Volume 2", []string{"punk", "goes", "90s", "volume", "2"}},
+		"vietnamese folding":  {"Bến Thượng Hải — Đàm Vĩnh Hưng", []string{"ben", "thuong", "hai", "dam", "vinh", "hung"}},
 		"empty":               {"", []string{}},
 		"only punctuation":    {" -- !! ", []string{}},
 	}

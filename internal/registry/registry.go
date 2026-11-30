@@ -496,6 +496,13 @@ func (r *Registry) start(server store.Server) (*Entry, error) {
 	entry.Library.SetOnActivity(func(kind, message string) {
 		r.RecordActivity(slug, name, kind, message)
 	})
+	if enricher, ok := backend.(interface{ SetOnEnrich(func()) }); ok {
+		enricher.SetOnEnrich(func() {
+			go func() {
+				_, _ = entry.Library.TryRefresh(ctx)
+			}()
+		})
+	}
 	go func() {
 		defer close(entry.done)
 		entry.Library.Run(ctx)

@@ -7,13 +7,32 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+func writeFoldedRune(b *strings.Builder, r rune) {
+	switch unicode.ToLower(r) {
+	case 'đ', 'ð':
+		b.WriteByte('d')
+	case 'ø':
+		b.WriteByte('o')
+	case 'ł':
+		b.WriteByte('l')
+	case 'ß':
+		b.WriteString("ss")
+	case 'æ':
+		b.WriteString("ae")
+	case 'œ':
+		b.WriteString("oe")
+	default:
+		b.WriteRune(unicode.ToLower(r))
+	}
+}
+
 func Tokens(s string) []string {
 	var b strings.Builder
 	for _, r := range norm.NFKD.String(s) {
 		switch {
 		case unicode.Is(unicode.M, r), r == '\'', r == '’', r == '‘', r == '`':
 		case unicode.IsLetter(r), unicode.IsDigit(r):
-			b.WriteRune(unicode.ToLower(r))
+			writeFoldedRune(&b, r)
 		default:
 			b.WriteByte(' ')
 		}
@@ -28,7 +47,7 @@ func CleanString(s string) string {
 		switch {
 		case unicode.Is(unicode.M, r), r == '\'', r == '’', r == '‘', r == '`':
 		case unicode.IsLetter(r), unicode.IsDigit(r):
-			b.WriteRune(unicode.ToLower(r))
+			writeFoldedRune(&b, r)
 		default:
 			b.WriteByte(' ')
 		}

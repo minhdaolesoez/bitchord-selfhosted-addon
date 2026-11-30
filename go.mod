@@ -3,6 +3,7 @@ module github.com/rairulyle/bitchord-selfhosted-addon
 go 1.27
 
 require (
+	github.com/dhowden/tag v0.0.0-20240417053706-3d75831295e8
 	github.com/gotd/td v0.166.1
 	golang.org/x/crypto v0.57.0
 	golang.org/x/text v0.42.0

@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/gotd/td/session"
 	tdtelegram "github.com/gotd/td/telegram"
@@ -27,27 +29,39 @@ import (
 )
 
 const (
-	partSize       = 512 * 1024 // 512 KiB MTProto download alignment
-	historyBatch   = 100
-	dialogsBatch   = 100
-	savedMsgID     = int64(7770000001) // synthetic ID if Saved Messages is used
+	partSize           = 512 * 1024 // 512 KiB MTProto download alignment
+	maxArtSniffBytes   = 2 * 1024 * 1024
+	historyBatch       = 100
+	dialogsBatch       = 100
+	maxDialogPages     = 50
+	syncSniffLimit     = 40 // max un-cached files sniffed inline per sync before backgrounding
+	sniffWorkers       = 3
+	cacheSchemaVersion = 2
+	savedMsgID         = int64(7770000001)
 )
 
 type ChannelInfo struct {
-	ID         int64
-	AccessHash int64
-	Title      string
-	Username   string
-	SavedMsgs  bool
+	ID         int64  `json:"id"`
+	AccessHash int64  `json:"access_hash"`
+	Title      string `json:"title"`
+	Username   string `json:"username,omitempty"`
+	IsChat     bool   `json:"is_chat,omitempty"`
+	SavedMsgs  bool   `json:"saved_msgs,omitempty"`
+}
+
+type HistoryBatchResult struct {
+	Messages []*tg.Message
+	RawCount int
+	MinID    int
 }
 
 // transport abstracts Telegram RPCs and aligned file downloads so unit tests
-// can exercise multi-channel indexing and byte-range streaming offline.
+// can exercise multi-channel indexing, tag sniffing, and byte-range streaming offline.
 type transport interface {
 	SelfUsername(ctx context.Context) (string, error)
 	ListChannels(ctx context.Context) ([]ChannelInfo, error)
 	ResolveUsername(ctx context.Context, username string) (ChannelInfo, error)
-	HistoryPage(ctx context.Context, ch ChannelInfo, offsetID, limit int) ([]*tg.Message, error)
+	HistoryPage(ctx context.Context, ch ChannelInfo, offsetID, limit int) (HistoryBatchResult, error)
 	FetchMessage(ctx context.Context, ch ChannelInfo, msgID int) (*tg.Message, error)
 	StreamLocation(ctx context.Context, dcID int, loc tg.InputFileLocationClass, alignedOffset int64, refresh downloader.RefreshFunc, dst io.Writer) error
 	Close() error
@@ -67,10 +81,19 @@ type Client struct {
 	mu        sync.RWMutex
 	transport transport
 	closed    bool
+	onEnrich  func()
 
-	cacheMu  sync.RWMutex
-	records  map[string]DocRecord
-	channels map[int64]ChannelInfo
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+	enriching atomic.Bool
+
+	cacheMu       sync.RWMutex
+	records       map[string]DocRecord
+	orderedIDs    []string
+	lastFilter    string
+	lastFullScan  time.Time
+	enrichPending atomic.Bool
+	channels      map[int64]ChannelInfo
 }
 
 func New(o Options) *Client {
@@ -78,10 +101,13 @@ func New(o Options) *Client {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	_ = bgCtx
 	c := &Client{
 		opts:      o,
 		log:       log,
 		transport: o.Transport,
+		bgCancel:  bgCancel,
 		records:   make(map[string]DocRecord),
 		channels:  make(map[int64]ChannelInfo),
 	}
@@ -91,12 +117,27 @@ func New(o Options) *Client {
 
 func (c *Client) Name() string { return "Telegram" }
 
+// SetOnEnrich registers a callback invoked when background audio-header tag
+// sniffing finishes a batch so the library index refreshes without re-scanning history.
+func (c *Client) SetOnEnrich(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onEnrich = fn
+}
+
 func (c *Client) Close() {
 	c.mu.Lock()
 	c.closed = true
+	bgCancel := c.bgCancel
 	tr := c.transport
 	c.transport = nil
 	c.mu.Unlock()
+
+	if bgCancel != nil {
+		bgCancel()
+	}
+	c.bgWG.Wait()
+
 	if tr != nil && c.opts.Transport == nil {
 		_ = tr.Close()
 	}
@@ -159,11 +200,7 @@ func (c *Client) Libraries(ctx context.Context) ([]media.Library, error) {
 	if err != nil {
 		return nil, mapRPCError(err)
 	}
-	c.cacheMu.Lock()
-	for _, ch := range chs {
-		c.channels[ch.ID] = ch
-	}
-	c.cacheMu.Unlock()
+	c.storeChannels(chs)
 
 	libs := make([]media.Library, 0, len(chs))
 	for _, ch := range chs {
@@ -195,11 +232,17 @@ func (c *Client) resolveChannels(ctx context.Context, tr transport, filter strin
 
 	tokens := ParseChannelFilter(filter)
 	if len(tokens) == 0 {
-		// Default: scan all channels (excluding Saved Messages unless explicitly selected)
 		var out []ChannelInfo
 		for _, ch := range dialogs {
-			if !ch.SavedMsgs {
+			if !ch.SavedMsgs && !ch.IsChat {
 				out = append(out, ch)
+			}
+		}
+		if len(out) == 0 {
+			for _, ch := range dialogs {
+				if !ch.SavedMsgs {
+					out = append(out, ch)
+				}
 			}
 		}
 		if len(out) == 0 && len(dialogs) > 0 {
@@ -212,8 +255,12 @@ func (c *Client) resolveChannels(ctx context.Context, tr transport, filter strin
 	var selected []ChannelInfo
 	seen := make(map[int64]bool)
 	for _, tok := range tokens {
-		if tok == "me" || tok == "@me" || tok == "saved" {
-			if ch, ok := byID[savedMsgID]; ok && !seen[ch.ID] {
+		if tok == "me" || tok == "@me" || tok == "saved" || tok == strconv.FormatInt(savedMsgID, 10) {
+			ch, ok := byID[savedMsgID]
+			if !ok {
+				ch = ChannelInfo{ID: savedMsgID, Title: "Saved Messages", SavedMsgs: true}
+			}
+			if !seen[ch.ID] {
 				seen[ch.ID] = true
 				selected = append(selected, ch)
 			}
@@ -239,7 +286,6 @@ func (c *Client) resolveChannels(ctx context.Context, tr transport, filter strin
 			}
 			continue
 		}
-		// Try resolving public @username if not in initial dialog list
 		resolved, err := tr.ResolveUsername(ctx, strings.TrimPrefix(uname, "@"))
 		if err == nil && resolved.ID != 0 && !seen[resolved.ID] {
 			seen[resolved.ID] = true
@@ -262,6 +308,24 @@ func (c *Client) storeChannels(chs []ChannelInfo) {
 }
 
 func (c *Client) AllTracks(ctx context.Context, library string) ([]media.Track, error) {
+	// Fast path: when triggered by background tag enrichment shortly after a full history scan,
+	// swap in the newly enriched records immediately without re-walking message history.
+	if c.enrichPending.CompareAndSwap(true, false) {
+		c.cacheMu.RLock()
+		recent := c.lastFilter == library && len(c.orderedIDs) > 0 && time.Since(c.lastFullScan) < 2*time.Minute
+		if recent {
+			tracks := make([]media.Track, 0, len(c.orderedIDs))
+			for _, id := range c.orderedIDs {
+				if rec, ok := c.records[id]; ok {
+					tracks = append(tracks, rec.Track)
+				}
+			}
+			c.cacheMu.RUnlock()
+			return tracks, nil
+		}
+		c.cacheMu.RUnlock()
+	}
+
 	tr, err := c.conn(ctx)
 	if err != nil {
 		return nil, err
@@ -272,10 +336,10 @@ func (c *Client) AllTracks(ctx context.Context, library string) ([]media.Track, 
 	}
 
 	nextRecords := make(map[string]DocRecord)
-	var tracks []media.Track
+	var orderedIDs []string
 
 	for _, ch := range channels {
-		chTracks, chRecords, err := c.scanChannel(ctx, tr, ch)
+		chIDs, chRecords, err := c.scanChannel(ctx, tr, ch)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -283,35 +347,83 @@ func (c *Client) AllTracks(ctx context.Context, library string) ([]media.Track, 
 			c.log.Warn("failed scanning telegram channel, skipping", "channel", ch.Title, "id", ch.ID, "error", err.Error())
 			continue
 		}
-		tracks = append(tracks, chTracks...)
-		for k, v := range chRecords {
-			nextRecords[k] = v
+		for _, id := range chIDs {
+			if _, exists := nextRecords[id]; !exists {
+				orderedIDs = append(orderedIDs, id)
+				nextRecords[id] = chRecords[id]
+			}
 		}
+	}
+
+	// Collect tracks whose embedded audio headers haven't been sniffed yet,
+	// prioritizing tracks missing Title/Artist/Duration (such as .wav documents)
+	// ahead of tracks that already have Title/Performer from Telegram attributes.
+	var highPrioritySniff, lowPrioritySniff []string
+	for _, id := range orderedIDs {
+		rec := nextRecords[id]
+		if !NeedsTagSniffing(rec) {
+			continue
+		}
+		if !rec.HasAuthoritativeTags || rec.Track.DurationSec <= 0 {
+			highPrioritySniff = append(highPrioritySniff, id)
+		} else {
+			lowPrioritySniff = append(lowPrioritySniff, id)
+		}
+	}
+	needSniff := append(highPrioritySniff, lowPrioritySniff...)
+
+	// Sniff up to syncSniffLimit right now so small channels / incremental new uploads
+	// get 100% embedded WAV/FLAC/MP4 tags immediately.
+	inlineBatch := needSniff
+	var backgroundBatch []string
+	if len(needSniff) > syncSniffLimit {
+		inlineBatch = needSniff[:syncSniffLimit]
+		backgroundBatch = slices.Clone(needSniff[syncSniffLimit:])
+	}
+	if len(inlineBatch) > 0 {
+		c.sniffBatch(ctx, tr, inlineBatch, nextRecords)
+	}
+
+	// Resolve any remaining untagged "PartA - PartB" filenames using known artists,
+	// cross-track singer repetition, and learned per-channel convention.
+	DisambiguateRecords(nextRecords)
+
+	tracks := make([]media.Track, 0, len(orderedIDs))
+	for _, id := range orderedIDs {
+		tracks = append(tracks, nextRecords[id].Track)
 	}
 
 	c.cacheMu.Lock()
 	for k, v := range nextRecords {
 		c.records[k] = v
 	}
+	c.orderedIDs = orderedIDs
+	c.lastFilter = library
+	c.lastFullScan = time.Now()
 	c.cacheMu.Unlock()
 	c.saveCache()
+
+	if len(backgroundBatch) > 0 {
+		c.startBackgroundEnrichment(backgroundBatch)
+	}
 
 	return tracks, nil
 }
 
-func (c *Client) scanChannel(ctx context.Context, tr transport, ch ChannelInfo) ([]media.Track, map[string]DocRecord, error) {
-	var tracks []media.Track
+func (c *Client) scanChannel(ctx context.Context, tr transport, ch ChannelInfo) ([]string, map[string]DocRecord, error) {
+	var orderedIDs []string
 	records := make(map[string]DocRecord)
 
 	offsetID := 0
+	pages := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		var msgs []*tg.Message
+		var batch HistoryBatchResult
 		for {
 			var err error
-			msgs, err = tr.HistoryPage(ctx, ch, offsetID, historyBatch)
+			batch, err = tr.HistoryPage(ctx, ch, offsetID, historyBatch)
 			if err == nil {
 				break
 			}
@@ -320,43 +432,229 @@ func (c *Client) scanChannel(ctx context.Context, tr transport, ch ChannelInfo) 
 			}
 			return nil, nil, mapRPCError(err)
 		}
-		if len(msgs) == 0 {
+		if batch.RawCount == 0 {
 			break
 		}
-		minID := offsetID
-		for _, msg := range msgs {
+		pages++
+		for _, msg := range batch.Messages {
 			if msg == nil || msg.ID <= 0 {
 				continue
-			}
-			if minID == 0 || msg.ID < minID {
-				minID = msg.ID
 			}
 			trackID := MakeTrackID(ch.ID, msg.ID)
 			editDate, _ := msg.GetEditDate()
 
-			// Reuse cached parsed record when message hasn't been edited, while updating fresh FileReference if present.
+			fresh, ok := ParseMessage(ch.ID, ch.AccessHash, ch.Title, msg)
+			if !ok {
+				continue
+			}
+
+			// Preserve previously sniffed embedded tags if the message hasn't been edited,
+			// while keeping the fresh FileReference and ChannelAccess hash!
 			c.cacheMu.RLock()
 			cached, hasCached := c.records[trackID]
 			c.cacheMu.RUnlock()
-			if hasCached && cached.EditDate == editDate && cached.ChannelAccess == ch.AccessHash {
-				if rec, ok := ParseMessage(ch.ID, ch.AccessHash, ch.Title, msg); ok {
-					records[trackID] = rec
-					tracks = append(tracks, rec.Track)
-					continue
-				}
+			if hasCached && cached.EditDate == editDate && cached.DocID == fresh.DocID && cached.TagSniffed {
+				cached.FileReference = fresh.FileReference
+				cached.ChannelAccess = ch.AccessHash
+				cached.ChannelTitle = ch.Title
+				fresh = cached
 			}
 
-			if rec, ok := ParseMessage(ch.ID, ch.AccessHash, ch.Title, msg); ok {
-				records[trackID] = rec
-				tracks = append(tracks, rec.Track)
+			if _, dup := records[trackID]; !dup {
+				orderedIDs = append(orderedIDs, trackID)
 			}
+			records[trackID] = fresh
 		}
-		if len(msgs) < historyBatch || minID == offsetID || minID <= 1 {
+		if pages%10 == 0 {
+			c.log.Info("scanning telegram channel history", "channel", ch.Title, "pages", pages, "tracks_found", len(records), "oldest_msg_id", batch.MinID)
+		}
+		if batch.MinID <= 0 || batch.MinID <= 1 || batch.MinID == offsetID {
 			break
 		}
-		offsetID = minID
+		offsetID = batch.MinID
 	}
-	return tracks, records, nil
+	return orderedIDs, records, nil
+}
+
+func (c *Client) sniffBatch(ctx context.Context, tr transport, ids []string, target map[string]DocRecord) {
+	var mu sync.Mutex
+	sem := make(chan struct{}, sniffWorkers)
+	var wg sync.WaitGroup
+
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		mu.Lock()
+		rec, ok := target[id]
+		mu.Unlock()
+		if !ok {
+			continue
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(id string, rec DocRecord) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			sniffCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			tags, err := c.sniffOne(sniffCtx, tr, rec, false)
+			cancel()
+			if err != nil {
+				return
+			}
+			ApplyAudioTags(&rec, tags)
+			mu.Lock()
+			target[id] = rec
+			mu.Unlock()
+		}(id, rec)
+	}
+	wg.Wait()
+}
+
+func (c *Client) startBackgroundEnrichment(ids []string) {
+	if !c.enriching.CompareAndSwap(false, true) {
+		return
+	}
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		c.enriching.Store(false)
+		return
+	}
+	c.bgWG.Add(1)
+	c.mu.RUnlock()
+
+	go func() {
+		defer c.bgWG.Done()
+		defer c.enriching.Store(false)
+
+		c.log.Info("starting background audio tag enrichment", "remaining_tracks", len(ids))
+		processed := 0
+		for _, id := range ids {
+			c.mu.RLock()
+			closed := c.closed
+			c.mu.RUnlock()
+			if closed {
+				return
+			}
+
+			c.cacheMu.RLock()
+			rec, ok := c.records[id]
+			c.cacheMu.RUnlock()
+			if !ok || rec.TagSniffed {
+				continue
+			}
+
+			stepCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			tr, err := c.conn(stepCtx)
+			if err == nil {
+				tags, serr := c.sniffOne(stepCtx, tr, rec, false)
+				if serr == nil {
+					ApplyAudioTags(&rec, tags)
+					c.cacheMu.Lock()
+					c.records[id] = rec
+					c.cacheMu.Unlock()
+					processed++
+				}
+			}
+			cancel()
+
+			if processed > 0 && processed%40 == 0 {
+				c.recomputeAndNotifyEnrich()
+			}
+		}
+		if processed > 0 {
+			c.recomputeAndNotifyEnrich()
+			c.log.Info("completed background audio tag enrichment", "enriched_tracks", processed)
+		}
+	}()
+}
+
+func (c *Client) recomputeAndNotifyEnrich() {
+	c.cacheMu.Lock()
+	DisambiguateRecords(c.records)
+	c.cacheMu.Unlock()
+	c.saveCache()
+
+	c.enrichPending.Store(true)
+	c.mu.RLock()
+	fn := c.onEnrich
+	c.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (c *Client) sniffOne(ctx context.Context, tr transport, rec DocRecord, wantArtBytes bool) (AudioTags, error) {
+	maxHead := int64(partSize)
+	if wantArtBytes {
+		maxHead = maxArtSniffBytes
+	}
+	headLen := min(rec.Size, maxHead)
+	head, err := c.readBytesAt(ctx, tr, rec, 0, headLen)
+	if err != nil {
+		return AudioTags{}, err
+	}
+
+	tags := SniffAudioTags(rec.Ext, rec.Size, head, nil, wantArtBytes)
+
+	// WAV (foobar2000/Mp3tag/dBpoweramp), DSF, and non-faststart MP4 files often
+	// store ID3v2 / LIST-INFO / moov metadata at the very end of the file.
+	needsTail := (tags.Title == "" || tags.Artist == "" || (wantArtBytes && len(tags.Picture) == 0)) &&
+		rec.Size > headLen &&
+		(rec.Ext == "wav" || rec.Ext == "wave" || rec.Ext == "m4a" || rec.Ext == "mp4" || rec.Ext == "alac" || rec.Ext == "dsf" || rec.Ext == "aiff" || rec.Ext == "aif")
+	if needsTail {
+		tailStart := max(int64(0), rec.Size-int64(partSize))
+		tail, terr := c.readBytesAt(ctx, tr, rec, tailStart, rec.Size-tailStart)
+		if terr == nil && len(tail) > 0 {
+			tags = SniffAudioTags(rec.Ext, rec.Size, head, tail, wantArtBytes)
+		}
+	}
+	return tags, nil
+}
+
+func (c *Client) readBytesAt(ctx context.Context, tr transport, rec DocRecord, start, wantLen int64) ([]byte, error) {
+	if wantLen <= 0 || start >= rec.Size {
+		return nil, nil
+	}
+	if start+wantLen > rec.Size {
+		wantLen = rec.Size - start
+	}
+	alignedOffset := (start / partSize) * partSize
+	skip := start - alignedOffset
+
+	var buf bytes.Buffer
+	buf.Grow(int(wantLen))
+	dlCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sw := &sliceWriter{
+		dst:    &buf,
+		skip:   skip,
+		remain: wantLen,
+		done:   cancel,
+	}
+	loc := &tg.InputDocumentFileLocation{
+		ID:            rec.DocID,
+		AccessHash:    rec.AccessHash,
+		FileReference: slices.Clone(rec.FileReference),
+	}
+	refreshFn := func(rctx context.Context) (tg.InputFileLocationClass, error) {
+		fresh, rerr := c.resolveRecord(rctx, rec.Track.ID, true)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return &tg.InputDocumentFileLocation{
+			ID:            fresh.DocID,
+			AccessHash:    fresh.AccessHash,
+			FileReference: slices.Clone(fresh.FileReference),
+		}, nil
+	}
+	err := tr.StreamLocation(dlCtx, rec.DCID, loc, alignedOffset, refreshFn, sw)
+	if err != nil && !sw.completed() && !errors.Is(err, context.Canceled) && buf.Len() == 0 {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func (c *Client) Track(ctx context.Context, id string) (media.Track, error) {
@@ -418,7 +716,13 @@ func (c *Client) resolveRecord(ctx context.Context, id string, forceRefresh bool
 	if !valid {
 		return DocRecord{}, media.ErrNotFound
 	}
+	// Preserve previously sniffed metadata across FileReference refreshes.
 	c.cacheMu.Lock()
+	if old, had := c.records[id]; had && old.TagSniffed && old.DocID == rec.DocID {
+		old.FileReference = rec.FileReference
+		old.ChannelAccess = ch.AccessHash
+		rec = old
+	}
 	c.records[id] = rec
 	c.cacheMu.Unlock()
 	return rec, nil
@@ -507,7 +811,6 @@ func (c *Client) OpenFile(ctx context.Context, track media.Track, method string,
 		defer cancelDL()
 		err := tr.StreamLocation(dlCtx, rec.DCID, loc, alignedOffset, refreshFn, sw)
 		if err != nil && !sw.completed() && !errors.Is(err, context.Canceled) {
-			// Fallback: if FILE_REFERENCE_EXPIRED surfaced before downloader invoked refreshFn, refresh once manually.
 			if tgerr.Is(err, "FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_EMPTY", "FILE_REFERENCE_INVALID") && sw.written == 0 {
 				if freshLoc, rerr := refreshFn(ctx); rerr == nil {
 					dlCtx2, cancel2 := context.WithCancel(ctx)
@@ -548,52 +851,72 @@ func (c *Client) OpenArt(ctx context.Context, track media.Track) (*http.Response
 			Body:          io.NopCloser(bytes.NewReader(rec.InlineThumb)),
 		}, nil
 	}
-	if rec.ThumbType == "" {
-		return nil, media.ErrNotFound
-	}
 	tr, err := c.conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	loc := &tg.InputDocumentFileLocation{
-		ID:            rec.DocID,
-		AccessHash:    rec.AccessHash,
-		FileReference: slices.Clone(rec.FileReference),
-		ThumbSize:     rec.ThumbType,
-	}
-	refreshFn := func(rctx context.Context) (tg.InputFileLocationClass, error) {
-		fresh, rerr := c.resolveRecord(rctx, track.ID, true)
-		if rerr != nil {
-			return nil, rerr
+	if rec.ThumbType != "" {
+		loc := &tg.InputDocumentFileLocation{
+			ID:            rec.DocID,
+			AccessHash:    rec.AccessHash,
+			FileReference: slices.Clone(rec.FileReference),
+			ThumbSize:     rec.ThumbType,
 		}
-		return &tg.InputDocumentFileLocation{
-			ID:            fresh.DocID,
-			AccessHash:    fresh.AccessHash,
-			FileReference: slices.Clone(fresh.FileReference),
-			ThumbSize:     fresh.ThumbType,
+		refreshFn := func(rctx context.Context) (tg.InputFileLocationClass, error) {
+			fresh, rerr := c.resolveRecord(rctx, track.ID, true)
+			if rerr != nil {
+				return nil, rerr
+			}
+			return &tg.InputDocumentFileLocation{
+				ID:            fresh.DocID,
+				AccessHash:    fresh.AccessHash,
+				FileReference: slices.Clone(fresh.FileReference),
+				ThumbSize:     fresh.ThumbType,
+			}, nil
+		}
+		var buf bytes.Buffer
+		if err := tr.StreamLocation(ctx, rec.DCID, loc, 0, refreshFn, &buf); err != nil {
+			return nil, mapRPCError(err)
+		}
+		if buf.Len() > 0 {
+			raw := buf.Bytes()
+			contentType := http.DetectContentType(raw)
+			if !strings.HasPrefix(contentType, "image/") {
+				contentType = "image/jpeg"
+			}
+			h := make(http.Header)
+			h.Set("Content-Type", contentType)
+			h.Set("Content-Length", strconv.Itoa(len(raw)))
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        h,
+				ContentLength: int64(len(raw)),
+				Body:          io.NopCloser(bytes.NewReader(raw)),
+			}, nil
+		}
+	}
+
+	// Fallback: extract embedded ID3v2 / FLAC PICTURE / MP4 covr artwork from the audio file!
+	tags, err := c.sniffOne(ctx, tr, rec, true)
+	if err == nil && len(tags.Picture) > 0 {
+		mime := tags.PictureMIME
+		if !strings.HasPrefix(mime, "image/") {
+			mime = http.DetectContentType(tags.Picture)
+		}
+		if !strings.HasPrefix(mime, "image/") {
+			mime = "image/jpeg"
+		}
+		h := make(http.Header)
+		h.Set("Content-Type", mime)
+		h.Set("Content-Length", strconv.Itoa(len(tags.Picture)))
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        h,
+			ContentLength: int64(len(tags.Picture)),
+			Body:          io.NopCloser(bytes.NewReader(tags.Picture)),
 		}, nil
 	}
-	var buf bytes.Buffer
-	if err := tr.StreamLocation(ctx, rec.DCID, loc, 0, refreshFn, &buf); err != nil {
-		return nil, mapRPCError(err)
-	}
-	if buf.Len() == 0 {
-		return nil, media.ErrNotFound
-	}
-	raw := buf.Bytes()
-	contentType := http.DetectContentType(raw)
-	if !strings.HasPrefix(contentType, "image/") {
-		contentType = "image/jpeg"
-	}
-	h := make(http.Header)
-	h.Set("Content-Type", contentType)
-	h.Set("Content-Length", strconv.Itoa(len(raw)))
-	return &http.Response{
-		StatusCode:    http.StatusOK,
-		Header:        h,
-		ContentLength: int64(len(raw)),
-		Body:          io.NopCloser(bytes.NewReader(raw)),
-	}, nil
+	return nil, media.ErrNotFound
 }
 
 // sliceWriter trims leading alignment padding and stops the MTProto stream as
@@ -663,7 +986,6 @@ func parseByteRange(raw string, size int64) (start, end int64, ok, satisfiable b
 	}
 	spec := strings.TrimSpace(strings.TrimPrefix(raw, "bytes="))
 	if strings.Contains(spec, ",") {
-		// Multi-part ranges fall back to 200 full body per RFC 9110.
 		return 0, 0, false, true
 	}
 	left, right, found := strings.Cut(spec, "-")
@@ -672,7 +994,6 @@ func parseByteRange(raw string, size int64) (start, end int64, ok, satisfiable b
 	}
 	left, right = strings.TrimSpace(left), strings.TrimSpace(right)
 	if left == "" {
-		// Suffix range: bytes=-500
 		suffix, err := strconv.ParseInt(right, 10, 64)
 		if err != nil || suffix <= 0 {
 			return 0, 0, false, false
@@ -712,8 +1033,9 @@ func mapRPCError(err error) error {
 // ---- Disk cache for fast restarts
 
 type persistedCache struct {
-	Records  []DocRecord   `json:"records"`
-	Channels []ChannelInfo `json:"channels"`
+	SchemaVersion int           `json:"schema_version"`
+	Records       []DocRecord   `json:"records"`
+	Channels      []ChannelInfo `json:"channels"`
 }
 
 func (c *Client) cachePath() string {
@@ -733,7 +1055,7 @@ func (c *Client) loadCache() {
 		return
 	}
 	var data persistedCache
-	if err := json.Unmarshal(raw, &data); err != nil {
+	if err := json.Unmarshal(raw, &data); err != nil || data.SchemaVersion != cacheSchemaVersion {
 		return
 	}
 	c.cacheMu.Lock()
@@ -755,8 +1077,9 @@ func (c *Client) saveCache() {
 	}
 	c.cacheMu.RLock()
 	data := persistedCache{
-		Records:  make([]DocRecord, 0, len(c.records)),
-		Channels: make([]ChannelInfo, 0, len(c.channels)),
+		SchemaVersion: cacheSchemaVersion,
+		Records:       make([]DocRecord, 0, len(c.records)),
+		Channels:      make([]ChannelInfo, 0, len(c.channels)),
 	}
 	for _, ch := range c.channels {
 		data.Channels = append(data.Channels, ch)
@@ -838,89 +1161,122 @@ func (m *mtprotoTransport) ListChannels(ctx context.Context) ([]ChannelInfo, err
 	seen := make(map[int64]bool)
 	var out []ChannelInfo
 
-	var (
-		offsetDate int
-		offsetID   int
-		offsetPeer tg.InputPeerClass = &tg.InputPeerEmpty{}
-	)
-
-	for page := 0; page < 10; page++ {
-		res, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
-			OffsetDate: offsetDate,
-			OffsetID:   offsetID,
-			OffsetPeer: offsetPeer,
-			Limit:      dialogsBatch,
-		})
-		if err != nil {
-			if waited, werr := tgerr.FloodWait(ctx, err); waited && werr == nil {
-				page--
-				continue
-			}
-			return nil, err
-		}
-
+	// Scan both main dialog folder (0) and Archived Chats folder (1) so archived music channels appear too!
+	for _, folderID := range []int{0, 1} {
 		var (
-			chats    []tg.ChatClass
-			messages []tg.MessageClass
-			users    []tg.UserClass
-			dialogs  []tg.DialogClass
-			complete bool
+			offsetDate int
+			offsetID   int
+			offsetPeer tg.InputPeerClass = &tg.InputPeerEmpty{}
 		)
-		switch d := res.(type) {
-		case *tg.MessagesDialogs:
-			chats, messages, users, dialogs = d.Chats, d.Messages, d.Users, d.Dialogs
-			complete = true
-		case *tg.MessagesDialogsSlice:
-			chats, messages, users, dialogs = d.Chats, d.Messages, d.Users, d.Dialogs
-			complete = len(dialogs) < dialogsBatch
-		default:
-			complete = true
-		}
 
-		chatMap := make(map[int64]*tg.Channel)
-		for _, ch := range chats {
-			if channel, ok := ch.(*tg.Channel); ok && !channel.Left {
-				accessHash, _ := channel.GetAccessHash()
-				uname, _ := channel.GetUsername()
-				info := ChannelInfo{
-					ID:         channel.ID,
-					AccessHash: accessHash,
-					Title:      channel.Title,
-					Username:   uname,
+		for page := 0; page < maxDialogPages; page++ {
+			req := &tg.MessagesGetDialogsRequest{
+				OffsetDate: offsetDate,
+				OffsetID:   offsetID,
+				OffsetPeer: offsetPeer,
+				Limit:      dialogsBatch,
+			}
+			if folderID == 1 {
+				req.SetFolderID(1)
+			}
+			res, err := api.MessagesGetDialogs(ctx, req)
+			if err != nil {
+				if waited, werr := tgerr.FloodWait(ctx, err); waited && werr == nil {
+					page--
+					continue
 				}
-				chatMap[channel.ID] = channel
-				if !seen[channel.ID] {
-					seen[channel.ID] = true
-					out = append(out, info)
+				if folderID == 1 {
+					// Folder 1 may fail or be unsupported on empty archive; ignore gracefully.
+					break
+				}
+				return nil, err
+			}
+
+			var (
+				chats    []tg.ChatClass
+				messages []tg.MessageClass
+				users    []tg.UserClass
+				dialogs  []tg.DialogClass
+				complete bool
+			)
+			switch d := res.(type) {
+			case *tg.MessagesDialogs:
+				chats, messages, users, dialogs = d.Chats, d.Messages, d.Users, d.Dialogs
+				complete = true
+			case *tg.MessagesDialogsSlice:
+				chats, messages, users, dialogs = d.Chats, d.Messages, d.Users, d.Dialogs
+				complete = len(dialogs) == 0
+			default:
+				complete = true
+			}
+
+			chatMap := make(map[int64]*tg.Channel)
+			for _, ch := range chats {
+				switch v := ch.(type) {
+				case *tg.Channel:
+					if !v.Left {
+						accessHash, _ := v.GetAccessHash()
+						uname, _ := v.GetUsername()
+						info := ChannelInfo{
+							ID:         v.ID,
+							AccessHash: accessHash,
+							Title:      v.Title,
+							Username:   uname,
+						}
+						chatMap[v.ID] = v
+						if !seen[v.ID] {
+							seen[v.ID] = true
+							out = append(out, info)
+						}
+					}
+				case *tg.Chat:
+					if !v.Left && !v.Deactivated {
+						info := ChannelInfo{
+							ID:     v.ID,
+							Title:  v.Title,
+							IsChat: true,
+						}
+						if !seen[v.ID] {
+							seen[v.ID] = true
+							out = append(out, info)
+						}
+					}
 				}
 			}
-		}
 
-		if complete || len(dialogs) == 0 {
-			break
-		}
-
-		// Compute pagination cursor from last dialog.
-		lastDlg, ok := dialogs[len(dialogs)-1].(*tg.Dialog)
-		if !ok {
-			break
-		}
-		offsetID = lastDlg.TopMessage
-		for _, mc := range messages {
-			if msg, ok := mc.(*tg.Message); ok && msg.ID == offsetID {
-				offsetDate = msg.Date
+			if complete || len(dialogs) == 0 {
 				break
 			}
-		}
-		offsetPeer = peerToInputPeer(lastDlg.Peer, chatMap, users)
-		if _, empty := offsetPeer.(*tg.InputPeerEmpty); empty {
-			break
+
+			lastDlg, ok := dialogs[len(dialogs)-1].(*tg.Dialog)
+			if !ok {
+				break
+			}
+			nextOffsetPeer := peerToInputPeer(lastDlg.Peer, chatMap, users)
+			if _, empty := nextOffsetPeer.(*tg.InputPeerEmpty); empty {
+				break
+			}
+			nextOffsetID := lastDlg.TopMessage
+			nextOffsetDate := offsetDate
+			for _, mc := range messages {
+				if msg, ok := mc.(*tg.Message); ok && msg.ID == nextOffsetID {
+					nextOffsetDate = msg.Date
+					break
+				}
+			}
+			if nextOffsetID == offsetID && nextOffsetDate == offsetDate {
+				break
+			}
+			offsetID = nextOffsetID
+			offsetDate = nextOffsetDate
+			offsetPeer = nextOffsetPeer
 		}
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
 		return strings.ToLower(out[i].Title) < strings.ToLower(out[j].Title)
 	})
+	out = append(out, ChannelInfo{ID: savedMsgID, Title: "Saved Messages", SavedMsgs: true})
 	return out, nil
 }
 
@@ -968,20 +1324,23 @@ func (m *mtprotoTransport) inputPeer(ch ChannelInfo) tg.InputPeerClass {
 	if ch.SavedMsgs {
 		return &tg.InputPeerSelf{}
 	}
+	if ch.IsChat {
+		return &tg.InputPeerChat{ChatID: ch.ID}
+	}
 	return &tg.InputPeerChannel{
 		ChannelID:  ch.ID,
 		AccessHash: ch.AccessHash,
 	}
 }
 
-func (m *mtprotoTransport) HistoryPage(ctx context.Context, ch ChannelInfo, offsetID, limit int) ([]*tg.Message, error) {
+func (m *mtprotoTransport) HistoryPage(ctx context.Context, ch ChannelInfo, offsetID, limit int) (HistoryBatchResult, error) {
 	res, err := m.client.API().MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{
 		Peer:     m.inputPeer(ch),
 		OffsetID: offsetID,
 		Limit:    limit,
 	})
 	if err != nil {
-		return nil, err
+		return HistoryBatchResult{}, err
 	}
 	var raw []tg.MessageClass
 	switch v := res.(type) {
@@ -992,17 +1351,29 @@ func (m *mtprotoTransport) HistoryPage(ctx context.Context, ch ChannelInfo, offs
 	case *tg.MessagesChannelMessages:
 		raw = v.Messages
 	}
+
+	minID := 0
 	out := make([]*tg.Message, 0, len(raw))
 	for _, item := range raw {
+		if item == nil {
+			continue
+		}
+		if id := item.GetID(); id > 0 && (minID == 0 || id < minID) {
+			minID = id
+		}
 		if msg, ok := item.(*tg.Message); ok {
 			out = append(out, msg)
 		}
 	}
-	return out, nil
+	return HistoryBatchResult{
+		Messages: out,
+		RawCount: len(raw),
+		MinID:    minID,
+	}, nil
 }
 
 func (m *mtprotoTransport) FetchMessage(ctx context.Context, ch ChannelInfo, msgID int) (*tg.Message, error) {
-	if ch.SavedMsgs {
+	if ch.SavedMsgs || ch.IsChat {
 		res, err := m.client.API().MessagesGetMessages(ctx, []tg.InputMessageClass{&tg.InputMessageID{ID: msgID}})
 		if err != nil {
 			return nil, err
